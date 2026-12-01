@@ -1,0 +1,1172 @@
+//! The tools: what an agent can read and change, on top of `fmlibre_core::Session`.
+//!
+//! Every write goes through the core's own checks (the build is one the editor knows or editing it was allowed, the
+//! object still belongs to the same person, the value fits the field, the old value looks like that field's, and it
+//! reads back as written). Each write is logged in memory for `fm_undo`.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fmlibre_core::{
+    ArraySource, Change, ClubFilter, ClubIndex, Entity, Field, Healed, Kind, Lifted, NameChange, NameKind, Nation,
+    PlayerFilter, PlayerIndex, PlayerOrder, RetirementSet, Scale, Session, StaffFilter, StaffIndex, StaffOrder, Target,
+    find_game, nations, sort_players, sort_staff,
+};
+use fmlibre_mem::Process;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+
+/// Most rows a search returns, and most people one fm_set_values call writes to.
+const MOST_ROWS: usize = 500;
+const MOST_TARGETS: usize = 1000;
+
+pub struct Server {
+    conn: Option<Conn>,
+    /// The default: the game is opened for reading only, and every tool that writes refuses. Writes are turned on with
+    /// --allow-writes or FMLIBRE_MCP_ALLOW_WRITES=1.
+    read_only: bool,
+}
+
+/// The connected game, the lists read from it, and the changes written through this server.
+struct Conn {
+    session: Session,
+    players: PlayerIndex,
+    staff: StaffIndex,
+    clubs: ClubIndex,
+    log: Vec<Entry>,
+}
+
+/// One change written through this server.
+struct Entry {
+    id: usize,
+    at_ms: u64,
+    entity: Entity,
+    uid: u32,
+    name: String,
+    what: String,
+    from: Value,
+    to: Value,
+    undo: Undo,
+    undone: bool,
+}
+
+/// What taking a change back takes.
+enum Undo {
+    Field { target: Target, change: Change },
+    Heal(Healed),
+    Lift(Lifted),
+    Retirement(RetirementSet),
+    Name(NameChange),
+}
+
+type Res<T> = Result<T, String>;
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn args<T: DeserializeOwned>(value: Value) -> Res<T> {
+    serde_json::from_value(value).map_err(|e| format!("Invalid arguments: {e}"))
+}
+
+impl Server {
+    pub fn new(read_only: bool) -> Self {
+        Self { conn: None, read_only }
+    }
+
+    pub fn call(&mut self, name: &str, a: Value) -> Res<Value> {
+        // Connect on first use, so that an agent can go straight to a search. fm_status tries too, but reports a
+        // failure as its answer (the game not running, no save loaded) rather than as an error.
+        if self.conn.is_none() {
+            match name {
+                "fm_connect" => {}
+                "fm_status" => {
+                    if let Err(e) = self.connect() {
+                        return Ok(json!({ "connected": false, "error": e,
+                            "hint": "Start FM27, load a save, then call fm_connect." }));
+                    }
+                }
+                _ => self.connect()?,
+            }
+        }
+        match name {
+            "fm_connect" => {
+                self.connect()?;
+                self.status()
+            }
+            "fm_status" => self.status(),
+            "fm_reload" => self.reload(),
+            "fm_allow_unknown_build" => {
+                self.refuse_read_only()?;
+                self.conn()?.session.allow_unknown_build();
+                self.status()
+            }
+            "fm_search_players" => self.search_players(args(a)?),
+            "fm_search_staff" => self.search_staff(args(a)?),
+            "fm_search_clubs" => self.search_clubs(args(a)?),
+            "fm_get_player" => self.get_player(args::<Uid>(a)?.uid),
+            "fm_get_staff" => self.get_staff(args::<Uid>(a)?.uid),
+            "fm_get_club" => self.get_club(args::<Uid>(a)?.uid),
+            "fm_list_nations" => self.list_nations(args(a)?),
+            "fm_list_fields" => self.list_fields(args(a)?),
+            "fm_read_values" => self.read_values(args(a)?),
+            "fm_set_values" => self.set_values(args(a)?),
+            "fm_extend_contract" => self.extend_contract(args(a)?),
+            "fm_heal_player" => self.heal(args::<Uid>(a)?.uid),
+            "fm_lift_bans" => self.lift_bans(args::<Uid>(a)?.uid),
+            "fm_prevent_retirement" => self.prevent_retirement(args::<Uid>(a)?.uid),
+            "fm_get_names" => self.get_names(args(a)?),
+            "fm_rename" => self.rename(args(a)?),
+            "fm_change_log" => self.change_log(),
+            "fm_undo" => self.undo(args::<UndoArgs>(a)?.id),
+            _ => Err(format!("Unknown tool: {name}")),
+        }
+    }
+
+    fn conn(&self) -> Res<&Conn> {
+        self.conn.as_ref().ok_or_else(|| "Not connected to the game: call fm_connect.".to_owned())
+    }
+
+    fn conn_mut(&mut self) -> Res<&mut Conn> {
+        self.conn.as_mut().ok_or_else(|| "Not connected to the game: call fm_connect.".to_owned())
+    }
+
+    fn refuse_read_only(&self) -> Res<()> {
+        if self.read_only {
+            return Err("Writes are off: this server is read-only unless it is started with --allow-writes (or \
+                        FMLIBRE_MCP_ALLOW_WRITES=1) in the MCP client's config. Nothing was written."
+                .into());
+        }
+        Ok(())
+    }
+
+    /// The connection for a write: refused while read-only, or once the game has loaded another save.
+    fn writer(&mut self) -> Res<&mut Conn> {
+        self.refuse_read_only()?;
+        let conn = self.conn_mut()?;
+        if conn.session.save_changed() {
+            return Err("The game has loaded a save (or gone back to its menu) since the data was read. \
+                        Call fm_reload first; nothing was written."
+                .into());
+        }
+        Ok(conn)
+    }
+
+    // ---------------------------------------------------------------- connection
+
+    fn connect(&mut self) -> Res<()> {
+        let pid = find_game(None).map_err(err)?;
+        let process = if self.read_only {
+            Process::open_read(pid).map_err(err)?
+        } else {
+            Process::open_read_write(pid).or_else(|_| Process::open_read(pid)).map_err(err)?
+        };
+        let session = Session::connect(process, ArraySource::ProfileFirst).map_err(err)?;
+        self.conn = Some(Conn::load(session, Vec::new())?);
+        Ok(())
+    }
+
+    fn reload(&mut self) -> Res<Value> {
+        let Some(Conn { mut session, log, .. }) = self.conn.take() else {
+            self.connect()?;
+            return self.status();
+        };
+        session.find_missing_arrays();
+        // Undo entries point at objects of the save they were written to: only keep them if it is still loaded.
+        let same_save = !session.save_changed();
+        let log = if same_save { log } else { Vec::new() };
+        match Conn::load(session, log) {
+            Ok(conn) => self.conn = Some(conn),
+            Err(e) => return Err(format!("Reading the game again failed ({e}); call fm_connect.")),
+        }
+        self.status()
+    }
+
+    fn status(&self) -> Res<Value> {
+        let Some(conn) = &self.conn else {
+            return Ok(json!({ "connected": false, "hint": "Start FM27, load a save, then call fm_connect." }));
+        };
+        let s = &conn.session;
+        let health = s.health();
+        let failed: Vec<String> = health.failed().into_iter().map(|c| c.to_string()).collect();
+        let can_write = s.process.can_write();
+        Ok(json!({
+            "connected": true,
+            "game": s.game,
+            "buildProfile": s.profile.as_ref().map(|p| p.name.clone()),
+            "knownBuild": s.known_build(),
+            "gameDate": s.game_date(),
+            "players": conn.players.len(),
+            "staff": conn.staff.len(),
+            "clubs": conn.clubs.len(),
+            "humanManagers": conn.staff.iter().filter(|m| m.is_human)
+                .map(|m| json!({ "uid": m.uid, "name": m.name, "club": m.club, "clubUid": m.club_uid }))
+                .collect::<Vec<_>>(),
+            "readOnlyMode": self.read_only,
+            "processWritable": can_write,
+            "editable": !self.read_only && can_write && s.writes_allowed() && !s.save_changed(),
+            "saveChangedSinceRead": s.save_changed(),
+            "failedChecks": failed,
+            "notes": status_notes(self.read_only, can_write, s),
+        }))
+    }
+
+    // ---------------------------------------------------------------- reading
+
+    fn search_players(&self, a: SearchArgs<PlayerFilter, PlayerOrder>) -> Res<Value> {
+        let conn = self.conn()?;
+        let filter = a.filter.unwrap_or_default();
+        let mut hits: Vec<_> = conn.players.search(&a.query).into_iter().filter(|p| filter.matches(p)).collect();
+        if let Some(order) = a.order {
+            sort_players(&mut hits, order);
+        }
+        Ok(page(hits, a.limit, a.offset))
+    }
+
+    fn search_staff(&self, a: SearchArgs<StaffFilter, StaffOrder>) -> Res<Value> {
+        let conn = self.conn()?;
+        let filter = a.filter.unwrap_or_default();
+        let mut hits: Vec<_> = conn.staff.search(&a.query).into_iter().filter(|s| filter.matches(s)).collect();
+        if let Some(order) = a.order {
+            sort_staff(&mut hits, order);
+        }
+        Ok(page(hits, a.limit, a.offset))
+    }
+
+    fn search_clubs(&self, a: SearchArgs<ClubFilter, ()>) -> Res<Value> {
+        let conn = self.conn()?;
+        let filter = a.filter.unwrap_or_default();
+        let hits: Vec<_> = conn.clubs.search(&a.query).into_iter().filter(|c| filter.matches(c)).collect();
+        Ok(page(hits, a.limit, a.offset))
+    }
+
+    fn get_player(&self, uid: u32) -> Res<Value> {
+        let conn = self.conn()?;
+        let player = conn.players.get(uid).ok_or_else(|| not_found(Entity::Player, uid))?;
+        let details = conn.session.player_details(player).map_err(err)?.ok_or_else(data_changed)?;
+        Ok(json!({ "summary": player, "details": details }))
+    }
+
+    fn get_staff(&self, uid: u32) -> Res<Value> {
+        let conn = self.conn()?;
+        let member = conn.staff.get(uid).ok_or_else(|| not_found(Entity::Staff, uid))?;
+        let details = conn.session.staff_details(member).map_err(err)?.ok_or_else(data_changed)?;
+        Ok(json!({ "summary": member, "details": details }))
+    }
+
+    fn get_club(&self, uid: u32) -> Res<Value> {
+        let conn = self.conn()?;
+        let club = conn.clubs.get(uid).ok_or_else(|| not_found(Entity::Club, uid))?;
+        let details = conn.session.club_details(club).map_err(err)?.ok_or_else(data_changed)?;
+        Ok(json!({ "summary": club, "details": details }))
+    }
+
+    fn list_nations(&self, a: QueryArgs) -> Res<Value> {
+        let conn = self.conn()?;
+        let needle = a.query.to_lowercase();
+        let list: Vec<Value> = conn
+            .nations()
+            .into_iter()
+            .filter(|n| needle.is_empty() || n.name.to_lowercase().contains(&needle))
+            .map(|n| json!({ "name": n.name, "uid": n.uid }))
+            .collect();
+        Ok(json!({ "total": list.len(), "nations": list }))
+    }
+
+    fn list_fields(&self, a: EntityArgs) -> Res<Value> {
+        let conn = self.conn()?;
+        let entity = editable_entity(a.entity)?;
+        let prefix = a.prefix.unwrap_or_default();
+        let fields: Vec<Value> = conn
+            .session
+            .fields(entity)
+            .into_iter()
+            .filter(|f| f.key.starts_with(&prefix))
+            .map(|f| describe_field(&conn.session, &f))
+            .collect();
+        Ok(json!({ "entity": entity, "total": fields.len(), "fields": fields }))
+    }
+
+    fn read_values(&self, a: ReadArgs) -> Res<Value> {
+        let conn = self.conn()?;
+        let entity = editable_entity(a.entity)?;
+        let (target, name) = conn.target(entity, a.uid)?;
+        let fields: Vec<Field> = conn
+            .session
+            .fields(entity)
+            .into_iter()
+            .filter(|f| conn.session.field_lock(f).is_none())
+            .filter(|f| a.fields.as_ref().is_none_or(|keys| keys.iter().any(|k| f.key == *k || f.key.starts_with(k))))
+            .collect();
+        let values = conn.session.read_fields(&target, &fields).map_err(err)?;
+        let mut out = Map::new();
+        for (field, value) in fields.iter().zip(values) {
+            let Some(value) = value.filter(|&v| field.is_plausible(v)) else { continue };
+            if field.kind == Kind::Date && value == 0 {
+                continue;
+            }
+            let shown = if a.raw { json!(value) } else { conn.show(field, value) };
+            out.insert(field.key.clone(), shown);
+        }
+        Ok(json!({ "entity": entity, "uid": a.uid, "name": name, "raw": a.raw, "values": out }))
+    }
+
+    // ---------------------------------------------------------------- writing
+
+    fn set_values(&mut self, a: SetArgs) -> Res<Value> {
+        let entity = editable_entity(a.entity)?;
+        let mut uids: Vec<u32> = a.uids.unwrap_or_default();
+        uids.extend(a.uid);
+        if uids.is_empty() {
+            return Err("Give uid or uids.".into());
+        }
+        if uids.len() > MOST_TARGETS {
+            return Err(format!("At most {MOST_TARGETS} people or clubs per call."));
+        }
+        if a.edits.is_empty() {
+            return Err("Give at least one edit.".into());
+        }
+        let conn = if a.dry_run { self.conn_mut()? } else { self.writer()? };
+        let mut results = Vec::new();
+        let (mut written, mut failed) = (0, 0);
+        for uid in uids {
+            let (target, name) = match conn.target(entity, uid) {
+                Ok(found) => found,
+                Err(e) => {
+                    failed += 1;
+                    results.push(json!({ "uid": uid, "ok": false, "error": e }));
+                    continue;
+                }
+            };
+            for edit in &a.edits {
+                let outcome = conn.set_one(&target, &name, &edit.field, &edit.value, a.raw, a.dry_run);
+                match outcome {
+                    Ok(mut row) => {
+                        if row.get("written").and_then(Value::as_bool) == Some(true) {
+                            written += 1;
+                        }
+                        row["uid"] = json!(uid);
+                        row["name"] = json!(name);
+                        results.push(row);
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        results.push(json!({ "uid": uid, "name": name, "field": edit.field, "ok": false, "error": e }));
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "dryRun": a.dry_run,
+            "written": written,
+            "failed": failed,
+            "results": results,
+            "note": if a.dry_run { "Nothing was written." } else { "Press Continue in FM to see the changes." },
+        }))
+    }
+
+    fn extend_contract(&mut self, a: ExtendArgs) -> Res<Value> {
+        let entity = a.entity.unwrap_or(Entity::Player);
+        if !matches!(entity, Entity::Player | Entity::Staff) {
+            return Err("Only players and staff have contracts.".into());
+        }
+        if !(1..=10).contains(&a.years) {
+            return Err("years must be 1 to 10.".into());
+        }
+        let conn = self.writer()?;
+        let (target, name) = conn.target(entity, a.uid)?;
+        let change = conn.session.extend_contract(&target, a.years).map_err(err)?;
+        let field = conn.session.field(entity, &change.field).map_err(err)?;
+        let (from, to) = (conn.show(&field, change.old), conn.show(&field, change.new));
+        conn.note_change(&change, change.new);
+        let id = conn.push(entity, a.uid, name, change.field.clone(), from, to, Undo::Field { target, change });
+        Ok(conn.entry_json(id))
+    }
+
+    fn heal(&mut self, uid: u32) -> Res<Value> {
+        let conn = self.writer()?;
+        let player = conn.players.get(uid).ok_or_else(|| not_found(Entity::Player, uid))?;
+        let name = player.name.clone();
+        let plan = conn.session.plan_heal(player).map_err(err)?;
+        let done = conn.session.apply_heal(&plan).map_err(err)?;
+        let id =
+            conn.push(Entity::Player, uid, name, "injuries".into(), json!(done.injuries), json!(0), Undo::Heal(done));
+        Ok(conn.entry_json(id))
+    }
+
+    fn lift_bans(&mut self, uid: u32) -> Res<Value> {
+        let conn = self.writer()?;
+        let player = conn.players.get(uid).ok_or_else(|| not_found(Entity::Player, uid))?;
+        let name = player.name.clone();
+        let plan = conn.session.plan_lift_bans(player).map_err(err)?;
+        let done = conn.session.apply_lift_bans(&plan).map_err(err)?;
+        let id = conn.push(Entity::Player, uid, name, "bans".into(), json!(done.bans), json!(0), Undo::Lift(done));
+        Ok(conn.entry_json(id))
+    }
+
+    fn prevent_retirement(&mut self, uid: u32) -> Res<Value> {
+        let conn = self.writer()?;
+        let player = conn.players.get(uid).ok_or_else(|| not_found(Entity::Player, uid))?;
+        let name = player.name.clone();
+        let plan = conn.session.plan_keep_playing(player).map_err(err)?;
+        let done = conn.session.apply_retirement(&plan).map_err(err)?;
+        let from = json!(done.date);
+        let id = conn.push(Entity::Player, uid, name, "retirement".into(), from, Value::Null, Undo::Retirement(done));
+        Ok(conn.entry_json(id))
+    }
+
+    fn get_names(&self, a: PersonArgs) -> Res<Value> {
+        let conn = self.conn()?;
+        let names = match a.entity.unwrap_or(Entity::Player) {
+            Entity::Player => {
+                let p = conn.players.get(a.uid).ok_or_else(|| not_found(Entity::Player, a.uid))?;
+                conn.session.player_names(p).map_err(err)?
+            }
+            Entity::Staff => {
+                let s = conn.staff.get(a.uid).ok_or_else(|| not_found(Entity::Staff, a.uid))?;
+                conn.session.staff_names(s).map_err(err)?
+            }
+            _ => return Err("Only players and staff have names to change.".into()),
+        };
+        Ok(json!(names))
+    }
+
+    fn rename(&mut self, a: RenameArgs) -> Res<Value> {
+        let entity = a.entity.unwrap_or(Entity::Player);
+        let conn = self.writer()?;
+        let to = a.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let (plan, old_name) = match entity {
+            Entity::Player => {
+                let p = conn.players.get(a.uid).ok_or_else(|| not_found(Entity::Player, a.uid))?;
+                (conn.session.plan_player_name(p, a.kind, to).map_err(err)?, p.name.clone())
+            }
+            Entity::Staff => {
+                let s = conn.staff.get(a.uid).ok_or_else(|| not_found(Entity::Staff, a.uid))?;
+                (conn.session.plan_staff_name(s, a.kind, to).map_err(err)?, s.name.clone())
+            }
+            _ => return Err("Only players and staff have names to change.".into()),
+        };
+        let done = conn.session.apply_name_change(&plan).map_err(err)?;
+        let what = format!("name.{}", a.kind.key());
+        let id = conn.push(entity, a.uid, old_name, what, Value::Null, json!(to), Undo::Name(done));
+        let mut entry = conn.entry_json(id);
+        entry["note"] = json!("Search results keep the old name until fm_reload.");
+        Ok(entry)
+    }
+
+    fn change_log(&self) -> Res<Value> {
+        let conn = self.conn()?;
+        let rows: Vec<Value> = conn.log.iter().rev().map(|e| conn.entry_json(e.id)).collect();
+        Ok(json!({ "total": rows.len(), "changes": rows }))
+    }
+
+    fn undo(&mut self, id: usize) -> Res<Value> {
+        let conn = self.writer()?;
+        let index = conn.log.iter().position(|e| e.id == id).ok_or_else(|| format!("No change with id {id}."))?;
+        if conn.log[index].undone {
+            return Err(format!("Change {id} is undone already."));
+        }
+        let session = &conn.session;
+        match &conn.log[index].undo {
+            Undo::Field { target, change } => {
+                let back = session.revert(target, change).map_err(err)?;
+                let change = change.clone();
+                conn.note_change(&change, back.new);
+            }
+            Undo::Heal(done) => session.undo_heal(done).map_err(err)?,
+            Undo::Lift(done) => session.undo_lift_bans(done).map_err(err)?,
+            Undo::Retirement(done) => session.undo_retirement(done).map_err(err)?,
+            Undo::Name(done) => session.undo_name_change(done).map_err(err)?,
+        }
+        conn.log[index].undone = true;
+        Ok(conn.entry_json(id))
+    }
+}
+
+impl Conn {
+    fn load(session: Session, log: Vec<Entry>) -> Res<Self> {
+        session.recheck();
+        let players = PlayerIndex::new(session.players().map_err(err)?);
+        let staff = StaffIndex::new(session.staff().map_err(err)?);
+        let clubs = ClubIndex::new(session.clubs().map_err(err)?);
+        Ok(Self { session, players, staff, clubs, log })
+    }
+
+    fn target(&self, entity: Entity, uid: u32) -> Res<(Target, String)> {
+        match entity {
+            Entity::Player => self.players.get(uid).map(|p| (p.target(), p.name.clone())),
+            Entity::Staff => self.staff.get(uid).map(|s| (s.target(), s.name.clone())),
+            Entity::Club => self.clubs.get(uid).map(|c| (c.target(), c.name.clone())),
+            Entity::NationalTeam | Entity::Competition => None,
+        }
+        .ok_or_else(|| not_found(entity, uid))
+    }
+
+    fn nations(&self) -> Vec<Nation> {
+        let players = self.players.iter().map(|p| (p.nation_address, p.nation.as_deref(), p.nation_uid));
+        let staff = self.staff.iter().map(|s| (s.nation_address, s.nation.as_deref(), s.nation_uid));
+        nations(players.chain(staff))
+    }
+
+    /// A stored value as the game shows it.
+    fn show(&self, field: &Field, stored: i64) -> Value {
+        match field.kind {
+            Kind::Date => date_text(stored),
+            Kind::Pointer if field.key == "nation" => self
+                .nations()
+                .into_iter()
+                .find(|n| n.address as i64 == stored)
+                .map_or_else(|| json!(format!("0x{stored:X}")), |n| json!(n.name)),
+            Kind::Pointer => json!(format!("0x{stored:X}")),
+            _ if field.blank == Some(stored) => Value::Null,
+            _ => json!(field.scale.shown(stored)),
+        }
+    }
+
+    /// The stored value `value` asks `field` to be set to.
+    fn parse(&self, field: &Field, value: &Value, raw: bool) -> Res<i64> {
+        let key = &field.key;
+        // Clients that can only send text (the schema asks for text, for models whose function calling takes no
+        // "any" type) give a blank as an empty string or "null"; JSON null is taken too.
+        let blank = match value {
+            Value::Null => true,
+            Value::String(s) => matches!(s.trim().to_lowercase().as_str(), "" | "null" | "none" | "blank"),
+            _ => false,
+        };
+        if blank {
+            return field.blank.ok_or_else(|| format!("{key} cannot be blank."));
+        }
+        match field.kind {
+            Kind::Date => match value {
+                Value::Number(n) => n.as_i64().ok_or_else(|| format!("{key}: not a date")),
+                Value::String(s) => parse_date(s).ok_or_else(|| format!("{key}: dates are YYYY-MM-DD, not {s:?}")),
+                _ => Err(format!("{key}: dates are YYYY-MM-DD")),
+            },
+            Kind::Pointer => {
+                let text = value.as_str().ok_or_else(|| format!("{key}: give a name or a 0x address"))?;
+                if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                    return i64::from_str_radix(hex, 16).map_err(|_| format!("{key}: bad address {text}"));
+                }
+                if key != "nation" {
+                    return Err(format!("{key}: only a 0x address can be given"));
+                }
+                let wanted = text.trim().to_lowercase();
+                let all = self.nations();
+                let found = all.iter().find(|n| n.name.to_lowercase() == wanted).or_else(|| {
+                    let mut partial = all.iter().filter(|n| n.name.to_lowercase().contains(&wanted));
+                    match (partial.next(), partial.next()) {
+                        (Some(one), None) => Some(one),
+                        _ => None,
+                    }
+                });
+                found
+                    .map(|n| n.address as i64)
+                    .ok_or_else(|| format!("No single nation matches {text:?}; see fm_list_nations."))
+            }
+            _ => {
+                let number = match value {
+                    Value::Bool(b) => i64::from(*b),
+                    Value::Number(n) => n
+                        .as_i64()
+                        .or_else(|| n.as_f64().map(|f| f.round() as i64))
+                        .ok_or_else(|| format!("{key}: not a number"))?,
+                    Value::String(s) => parse_number(s).ok_or_else(|| format!("{key}: not a number: {s}"))?,
+                    _ => return Err(format!("{key}: not a number")),
+                };
+                Ok(if raw { number } else { field.scale.stored(number) })
+            }
+        }
+    }
+
+    /// Sets one field of one person or club; with `dry_run`, only says what it would do.
+    fn set_one(
+        &mut self,
+        target: &Target,
+        name: &str,
+        key: &str,
+        value: &Value,
+        raw: bool,
+        dry_run: bool,
+    ) -> Res<Value> {
+        let field = self.session.field(target.entity, key).map_err(err)?;
+        if let Some(lock) = self.session.field_lock(&field) {
+            return Err(format!("{key} cannot be written now: {lock}"));
+        }
+        let stored = self.parse(&field, value, raw)?;
+        if !field.takes(stored) {
+            let (min, max) = shown_range(&field);
+            return Err(format!("{key}: {value} is out of range ({min} to {max})"));
+        }
+        let current = self.session.read_field(target, &field).map_err(err)?;
+        let (from, to) = (self.show(&field, current), self.show(&field, stored));
+        if current == stored {
+            return Ok(
+                json!({ "field": key, "ok": true, "written": false, "from": from, "to": to, "note": "unchanged" }),
+            );
+        }
+        if dry_run {
+            return Ok(json!({ "field": key, "ok": true, "written": false, "from": from, "to": to }));
+        }
+        let change = self.session.write_field(target, &field, stored).map_err(err)?;
+        let from = self.show(&field, change.old);
+        self.note_change(&change, change.new);
+        let id = self.push(
+            target.entity,
+            target.uid,
+            name.to_owned(),
+            key.to_owned(),
+            from.clone(),
+            to.clone(),
+            Undo::Field { target: *target, change },
+        );
+        Ok(json!({ "field": key, "ok": true, "written": true, "from": from, "to": to, "changeId": id }))
+    }
+
+    /// Keeps the search lists in step with a value just written.
+    fn note_change(&mut self, change: &Change, value: i64) {
+        let value = if change.field.starts_with("attribute.") {
+            self.session.field(change.entity, &change.field).map_or(value, |f| f.scale.shown(value))
+        } else {
+            value
+        };
+        let today = self.session.game_date();
+        match change.entity {
+            Entity::Player => self.players.update(change.uid, |p| {
+                p.note_change(&change.field, value);
+                if change.field == "date_of_birth" {
+                    p.note_birth(today);
+                }
+            }),
+            Entity::Staff => self.staff.update(change.uid, |s| s.note_change(&change.field, value)),
+            Entity::Club => self.clubs.update(change.uid, |c| c.note_change(&change.field, value)),
+            Entity::NationalTeam | Entity::Competition => false,
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        entity: Entity,
+        uid: u32,
+        name: String,
+        what: String,
+        from: Value,
+        to: Value,
+        undo: Undo,
+    ) -> usize {
+        let id = self.log.last().map_or(1, |e| e.id + 1);
+        self.log.push(Entry { id, at_ms: now_ms(), entity, uid, name, what, from, to, undo, undone: false });
+        id
+    }
+
+    fn entry_json(&self, id: usize) -> Value {
+        let Some(e) = self.log.iter().find(|e| e.id == id) else { return Value::Null };
+        json!({
+            "changeId": e.id,
+            "atMs": e.at_ms,
+            "entity": e.entity,
+            "uid": e.uid,
+            "name": e.name,
+            "change": e.what,
+            "from": e.from,
+            "to": e.to,
+            "undone": e.undone,
+        })
+    }
+}
+
+// -------------------------------------------------------------------- helpers
+
+fn page<T: serde::Serialize>(hits: Vec<&T>, limit: Option<usize>, offset: Option<usize>) -> Value {
+    let limit = limit.unwrap_or(25).clamp(1, MOST_ROWS);
+    let offset = offset.unwrap_or(0);
+    let rows: Vec<&T> = hits.iter().skip(offset).take(limit).copied().collect();
+    json!({ "total": hits.len(), "offset": offset, "rows": rows })
+}
+
+fn not_found(entity: Entity, uid: u32) -> String {
+    format!("No {entity} with uid {uid} in the lists read from the game (fm_reload if the game moved on).")
+}
+
+fn data_changed() -> String {
+    "This data changed in the game while it was read; call fm_reload and try again.".into()
+}
+
+fn editable_entity(entity: Entity) -> Res<Entity> {
+    match entity {
+        Entity::NationalTeam | Entity::Competition => {
+            Err("National teams and competitions are not supported by this server yet.".into())
+        }
+        other => Ok(other),
+    }
+}
+
+fn date_text(number: i64) -> Value {
+    if number <= 0 {
+        return Value::Null;
+    }
+    json!(format!("{:04}-{:02}-{:02}", number / 10000, number / 100 % 100, number % 100))
+}
+
+/// A number given as text: "18", "50,000,000", "1.5" (rounded), or true/false/yes/no for a yes/no field.
+fn parse_number(text: &str) -> Option<i64> {
+    let text = text.trim().replace([',', '_', ' '], "");
+    match text.to_lowercase().as_str() {
+        "true" | "yes" | "on" => return Some(1),
+        "false" | "no" | "off" => return Some(0),
+        _ => {}
+    }
+    text.parse::<i64>().ok().or_else(|| text.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+}
+
+fn parse_date(text: &str) -> Option<i64> {
+    let mut parts = text.trim().split(['-', '/', '.']);
+    let (y, m, d) =
+        (parts.next()?.parse::<i64>().ok()?, parts.next()?.parse::<i64>().ok()?, parts.next()?.parse::<i64>().ok()?);
+    (parts.next().is_none() && (1..=12).contains(&m) && (1..=31).contains(&d)).then_some(y * 10000 + m * 100 + d)
+}
+
+fn shown_range(field: &Field) -> (Value, Value) {
+    match field.kind {
+        Kind::Date => (date_text(field.min), date_text(field.max)),
+        Kind::Pointer => (Value::Null, Value::Null),
+        _ => (json!(field.scale.shown(field.min)), json!(field.scale.shown(field.max))),
+    }
+}
+
+fn describe_field(session: &Session, f: &Field) -> Value {
+    let (min, max) = shown_range(f);
+    let shows = match f.scale {
+        Scale::Plain => "as stored",
+        Scale::Attribute => "1-20 (stored 0-100)",
+        Scale::Percent => "percent 0-100 (stored 0-10000)",
+    };
+    json!({
+        "key": f.key,
+        "kind": f.kind,
+        "scale": f.scale,
+        "shownAs": shows,
+        "min": min,
+        "max": max,
+        "storedMin": f.min,
+        "storedMax": f.max,
+        "blankAllowed": f.blank.is_some(),
+        "choices": f.choices,
+        "locked": session.field_lock(f).map(|l| l.to_string()),
+    })
+}
+
+fn status_notes(read_only: bool, can_write: bool, s: &Session) -> Vec<String> {
+    let mut notes = Vec::new();
+    if read_only {
+        notes.push(
+            "Read-only (the default): add --allow-writes to the server's args in the MCP client's config to \
+                    allow edits."
+                .to_owned(),
+        );
+    } else if !can_write {
+        notes.push(
+            "The game could only be opened for reading. Run the MCP client as the same user as FM \
+                    (or as administrator for the Game Pass build)."
+                .to_owned(),
+        );
+    }
+    if !s.known_build() && !s.writes_allowed() {
+        notes.push(
+            "This FM27 build has no FMLibreEditor profile yet: writes are off. Update fmlibre-mcp, or \
+                    call fm_allow_unknown_build if the user accepts the risk."
+                .to_owned(),
+        );
+    }
+    if s.save_changed() {
+        notes.push("The game loaded a save since the lists were read: call fm_reload.".to_owned());
+    }
+    if !read_only {
+        notes.push(
+            "Do not edit while the FMLibreEditor app is also editing this game: they do not know about each \
+                    other's changes."
+                .to_owned(),
+        );
+    }
+    notes.push("Back up the save before large edits; use offline single-player saves only.".to_owned());
+    notes
+}
+
+// -------------------------------------------------------------------- arguments
+
+#[derive(Deserialize)]
+struct Uid {
+    uid: u32,
+}
+
+#[derive(Deserialize)]
+struct UndoArgs {
+    id: usize,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct QueryArgs {
+    query: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchArgs<F, O> {
+    #[serde(default)]
+    query: String,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    filter: Option<F>,
+    order: Option<O>,
+}
+
+#[derive(Deserialize)]
+struct EntityArgs {
+    entity: Entity,
+    prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReadArgs {
+    entity: Entity,
+    uid: u32,
+    fields: Option<Vec<String>>,
+    #[serde(default)]
+    raw: bool,
+}
+
+#[derive(Deserialize)]
+struct EditArg {
+    field: String,
+    value: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetArgs {
+    entity: Entity,
+    uid: Option<u32>,
+    uids: Option<Vec<u32>>,
+    edits: Vec<EditArg>,
+    #[serde(default)]
+    raw: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+struct ExtendArgs {
+    entity: Option<Entity>,
+    uid: u32,
+    years: i64,
+}
+
+#[derive(Deserialize)]
+struct PersonArgs {
+    entity: Option<Entity>,
+    uid: u32,
+}
+
+#[derive(Deserialize)]
+struct RenameArgs {
+    entity: Option<Entity>,
+    uid: u32,
+    kind: NameKind,
+    name: Option<String>,
+}
+
+// -------------------------------------------------------------------- tool list
+
+/// Nation names come from the game's own database, in the language FM is set to.
+const NATION_TEXT: &str = "Part of the nation's name as the game shows it, in the game's display language \
+                           (see fm_list_nations).";
+
+pub fn tool_list() -> Value {
+    let entity = json!({ "type": "string", "enum": ["player", "staff", "club"] });
+    let person = json!({ "type": "string", "enum": ["player", "staff"], "description": "player when left out" });
+    let uid = json!({ "type": "integer", "minimum": 0, "description": "The uid from a search result." });
+    let attr_bounds = json!({
+        "type": "array",
+        "description": "Bounds on attributes as shown in game (1-20), all of which must hold.",
+        "items": { "type": "object", "properties": {
+            "key": { "type": "string", "description": "e.g. finishing, pace, determination (staff: tactical, man_management...)" },
+            "min": { "type": "integer" }, "max": { "type": "integer" } }, "required": ["key"] }
+    });
+    let date = json!({ "type": "object", "description": "A date", "properties": {
+        "year": { "type": "integer" }, "month": { "type": "integer" }, "day": { "type": "integer" } } });
+    let paging = |filter: Value, order: Option<Value>| {
+        let mut props = json!({
+            "query": { "type": "string", "description": "Part of a name; empty or left out for everyone." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": MOST_ROWS, "description": "25 when left out" },
+            "offset": { "type": "integer", "minimum": 0, "description": "0 when left out" },
+            "filter": filter,
+        });
+        if let Some(order) = order {
+            props["order"] = order;
+        }
+        json!({ "type": "object", "properties": props })
+    };
+    let player_filter = json!({ "type": "object", "properties": {
+        "position": { "type": "string", "enum": ["gk","sw","dl","dc","dr","dm","ml","mc","mr","aml","amc","amr","st","wbl","wbr"],
+                      "description": "Players rated 15+ (accomplished) in this position." },
+        "minAge": { "type": "integer" }, "maxAge": { "type": "integer" },
+        "minCurrentAbility": { "type": "integer", "description": "CA, 1-200" },
+        "minPotentialAbility": { "type": "integer", "description": "PA, 1-200" },
+        "nation": { "type": "string", "description": NATION_TEXT }, "club": { "type": "string" }, "clubUid": { "type": "integer" },
+        "freeAgents": { "type": "boolean" }, "contractExpiresBy": date,
+        "transferListed": { "type": "boolean" }, "loanListed": { "type": "boolean" },
+        "women": { "type": "boolean" }, "attributes": attr_bounds } });
+    let staff_filter = json!({ "type": "object", "properties": {
+        "job": { "type": "integer" }, "minAge": { "type": "integer" }, "maxAge": { "type": "integer" },
+        "minCurrentAbility": { "type": "integer" }, "minPotentialAbility": { "type": "integer" },
+        "nation": { "type": "string", "description": NATION_TEXT }, "club": { "type": "string" }, "unemployed": { "type": "boolean" },
+        "contractExpiresBy": date, "women": { "type": "boolean" }, "attributes": attr_bounds } });
+    let club_filter = json!({ "type": "object", "properties": {
+        "women": { "type": "boolean" }, "nation": { "type": "string", "description": NATION_TEXT }, "leagueUid": { "type": "integer" },
+        "minReputation": { "type": "integer" }, "maxReputation": { "type": "integer" } } });
+    let player_order = json!({ "type": "object", "properties": {
+        "by": { "type": "string", "enum": ["currentAbility","potentialAbility","age","name","nation","club","contractExpires"] },
+        "ascending": { "type": "boolean" } } });
+    let staff_order = json!({ "type": "object", "properties": {
+        "by": { "type": "string", "enum": ["currentAbility","potentialAbility","age","name","nation","club"] },
+        "ascending": { "type": "boolean" } } });
+    let just_uid = json!({ "type": "object", "properties": { "uid": uid }, "required": ["uid"] });
+    let ro = json!({ "readOnlyHint": true });
+    let rw = json!({ "readOnlyHint": false, "destructiveHint": true });
+
+    let tool = |name: &str, description: &str, schema: Value, annotations: &Value| json!({ "name": name, "description": description, "inputSchema": schema, "annotations": annotations });
+    let empty = json!({ "type": "object", "properties": {} });
+
+    json!([
+        tool(
+            "fm_connect",
+            "Attach to the running FM27 (a save must be loaded) and read every player, member of staff \
+              and club. Returns the build, in-game date, counts, the human manager(s) and whether editing is possible.",
+            empty.clone(),
+            &ro
+        ),
+        tool("fm_status", "Connection state, in-game date and whether edits can be written now.", empty.clone(), &ro),
+        tool(
+            "fm_reload",
+            "Read the game's lists again: after days have passed in game, or after the game loaded a save.",
+            empty.clone(),
+            &ro
+        ),
+        tool(
+            "fm_allow_unknown_build",
+            "Allow writing to an FM27 build FMLibreEditor has no profile for, as far as its \
+              safety checks pass. Only with the user's explicit consent.",
+            empty.clone(),
+            &rw
+        ),
+        tool(
+            "fm_search_players",
+            "Search players by name and filters; best current ability first unless ordered \
+              otherwise. Rows: uid, name, age, nation, club, positions, contract end, CA, PA. Nation names are in the \
+              game's display language.",
+            paging(player_filter, Some(player_order)),
+            &ro
+        ),
+        tool(
+            "fm_search_staff",
+            "Search non-playing staff (managers, coaches, scouts, physios...) by name and filters.",
+            paging(staff_filter, Some(staff_order)),
+            &ro
+        ),
+        tool(
+            "fm_search_clubs",
+            "Search clubs by name and filters; highest reputation first.",
+            paging(club_filter, None),
+            &ro
+        ),
+        tool(
+            "fm_get_player",
+            "A player's full profile: attributes, positions, personality, contract, injuries, \
+              bans, loan, reputation and more.",
+            just_uid.clone(),
+            &ro
+        ),
+        tool("fm_get_staff", "A member of staff's full profile.", just_uid.clone(), &ro),
+        tool(
+            "fm_get_club",
+            "A club's profile: finances, stadium, reputation, facilities and more.",
+            just_uid.clone(),
+            &ro
+        ),
+        tool(
+            "fm_list_nations",
+            "Nations as the game names them, in the game's display language (e.g. 瑞典 for Sweden \
+              when FM runs in Chinese): use these names for nation filters and for the nation field.",
+            json!({ "type": "object", "properties": { "query": { "type": "string" } } }),
+            &ro
+        ),
+        tool(
+            "fm_list_fields",
+            "The fields fm_read_values / fm_set_values know for an entity: key, type, range as \
+              shown in game, allowed choices, and whether a safety check locks it on this build.",
+            json!({ "type": "object", "properties": { "entity": entity,
+                 "prefix": { "type": "string", "description": "Only keys starting with this, e.g. attribute., contract., finance." } },
+                 "required": ["entity"] }),
+            &ro
+        ),
+        tool(
+            "fm_read_values",
+            "Current values of a player's, staff member's or club's editable fields, as shown in game \
+              (attributes 1-20, dates YYYY-MM-DD, money in pounds).",
+            json!({ "type": "object", "properties": { "entity": entity, "uid": uid,
+                 "fields": { "type": "array", "items": { "type": "string" }, "description": "Keys or key prefixes; all when left out." },
+                 "raw": { "type": "boolean", "description": "Stored values instead of shown ones." } },
+                 "required": ["entity", "uid"] }),
+            &ro
+        ),
+        tool(
+            "fm_set_values",
+            "Write fields of one or many players, staff or clubs. Values as shown in game unless raw. \
+              Each edit is checked and written on its own; failures change nothing. Every write is logged for fm_undo. \
+              Use dryRun first to preview. The game shows changes after Continue.",
+            json!({ "type": "object", "properties": {
+                 "entity": entity, "uid": uid,
+                 "uids": { "type": "array", "items": { "type": "integer" }, "maxItems": MOST_TARGETS },
+                 "edits": { "type": "array", "minItems": 1, "items": { "type": "object", "properties": {
+                     "field": { "type": "string", "description": "A key from fm_list_fields, e.g. attribute.finishing, current_ability, contract.wage, finance.balance" },
+                     "value": { "type": "string", "description": "The new value as text: a number such as 18 or \
+                         50000000, YYYY-MM-DD for a date, a nation's name for nation, true or false for a yes/no \
+                         field, or empty to blank a field that can be blank." } },
+                     "required": ["field", "value"] } },
+                 "raw": { "type": "boolean" }, "dryRun": { "type": "boolean" } },
+                 "required": ["entity", "edits"] }),
+            &rw
+        ),
+        tool(
+            "fm_extend_contract",
+            "Make a player's or staff member's contract end some years later.",
+            json!({ "type": "object", "properties": { "entity": person, "uid": uid,
+                 "years": { "type": "integer", "minimum": 1, "maximum": 10 } }, "required": ["uid", "years"] }),
+            &rw
+        ),
+        tool("fm_heal_player", "Heal all of a player's current injuries.", just_uid.clone(), &rw),
+        tool("fm_lift_bans", "Lift all of a player's current bans.", just_uid.clone(), &rw),
+        tool(
+            "fm_prevent_retirement",
+            "Take a player's planned retirement out of the game's plans.",
+            just_uid.clone(),
+            &rw
+        ),
+        tool(
+            "fm_get_names",
+            "A player's or staff member's first, last, common and full name as stored.",
+            json!({ "type": "object", "properties": { "entity": person, "uid": uid }, "required": ["uid"] }),
+            &ro
+        ),
+        tool(
+            "fm_rename",
+            "Change a player's or staff member's first, last, common or full name (null clears a common \
+              or full name). Kept in the save once the user saves.",
+            json!({ "type": "object", "properties": { "entity": person, "uid": uid,
+                 "kind": { "type": "string", "enum": ["first", "last", "common", "full"] },
+                 "name": { "type": "string", "description": "The new name; empty clears a common or full name." } },
+                 "required": ["uid", "kind", "name"] }),
+            &rw
+        ),
+        tool("fm_change_log", "Every change written through this server since it connected, newest first.", empty, &ro),
+        tool(
+            "fm_undo",
+            "Take back one change from fm_change_log by its changeId.",
+            json!({ "type": "object", "properties": { "id": { "type": "integer" } }, "required": ["id"] }),
+            &rw
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Walks a schema and notes every place that breaks a rule some clients enforce. Gemini's function calling is
+    /// the strictest: one type per node (no type arrays, no anyOf/oneOf/allOf), items on every array, and no $schema,
+    /// $ref or additionalProperties. Typeless nodes are refused too, as not every client takes "any".
+    fn problems(schema: &Value, at: &str, out: &mut Vec<String>) {
+        let Some(node) = schema.as_object() else {
+            out.push(format!("{at}: not an object"));
+            return;
+        };
+        for banned in ["anyOf", "oneOf", "allOf", "not", "$ref", "$schema", "additionalProperties", "const", "default"]
+        {
+            if node.contains_key(banned) {
+                out.push(format!("{at}: uses {banned}"));
+            }
+        }
+        match node.get("type") {
+            Some(Value::String(kind)) => {
+                if kind == "array" {
+                    match node.get("items") {
+                        Some(items) => problems(items, &format!("{at}[]"), out),
+                        None => out.push(format!("{at}: array without items")),
+                    }
+                }
+                if kind == "object" {
+                    let properties = node.get("properties").and_then(Value::as_object);
+                    for (name, sub) in properties.into_iter().flatten() {
+                        problems(sub, &format!("{at}.{name}"), out);
+                    }
+                    for name in node.get("required").and_then(Value::as_array).into_iter().flatten() {
+                        let name = name.as_str().unwrap_or_default();
+                        if !properties.is_some_and(|p| p.contains_key(name)) {
+                            out.push(format!("{at}: requires {name}, which it does not define"));
+                        }
+                    }
+                }
+            }
+            Some(other) => out.push(format!("{at}: type is {other}, not one type")),
+            None => out.push(format!("{at}: no type")),
+        }
+    }
+
+    #[test]
+    fn every_tool_schema_suits_strict_clients() {
+        let tools = tool_list();
+        let tools = tools.as_array().expect("a list of tools");
+        assert!(!tools.is_empty());
+        let mut out = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        for tool in tools {
+            let name = tool["name"].as_str().expect("a name");
+            assert!(names.insert(name.to_owned()), "{name} is listed twice");
+            assert!(
+                name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "{name}: tool names must be letters, digits and _ only"
+            );
+            assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()), "{name}: no description");
+            assert_eq!(tool["inputSchema"]["type"], "object", "{name}: input is not an object");
+            problems(&tool["inputSchema"], name, &mut out);
+        }
+        assert!(out.is_empty(), "schemas strict clients would refuse:\n{}", out.join("\n"));
+    }
+
+    #[test]
+    fn numbers_as_text() {
+        assert_eq!(parse_number("18"), Some(18));
+        assert_eq!(parse_number(" 50,000,000 "), Some(50_000_000));
+        assert_eq!(parse_number("1.6"), Some(2));
+        assert_eq!(parse_number("-5"), Some(-5));
+        assert_eq!(parse_number("Yes"), Some(1));
+        assert_eq!(parse_number("false"), Some(0));
+        assert_eq!(parse_number("eighteen"), None);
+        assert_eq!(parse_number("NaN"), None);
+    }
+
+    #[test]
+    fn dates_as_text() {
+        assert_eq!(parse_date("2031-06-30"), Some(20310630));
+        assert_eq!(parse_date("2031/6/30"), Some(20310630));
+        assert_eq!(parse_date("2031-13-01"), None);
+        assert_eq!(parse_date("30 June 2031"), None);
+        assert_eq!(date_text(20310630), json!("2031-06-30"));
+        assert_eq!(date_text(0), Value::Null);
+    }
+}

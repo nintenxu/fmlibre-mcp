@@ -1,0 +1,25 @@
+[package]
+name = "fmlibre-mcp"
+description = "Unofficial MCP server that lets an AI agent read and edit a running Football Manager 27, built on FMLibreEditor's core"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/nintenxu/fmlibre-mcp"
+readme = "README.md"
+publish = false
+
+[dependencies]
+# FMLibreEditor's core, pinned to a release tag. It is an internal API with no stability promise between versions:
+# move the tag forward on purpose, then build and test against a real game before releasing.
+fmlibre-core = { git = "https://github.com/tozmoz/FMLibreEditor", tag = "v0.5.6" }
+fmlibre-mem = { git = "https://github.com/tozmoz/FMLibreEditor", tag = "v0.5.6" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
