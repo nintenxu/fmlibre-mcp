@@ -18,7 +18,7 @@ editor for FM27. It uses the same build profiles, the same safety checks before 
 
 - "Who are the best U21 strikers with at least 15 finishing and pace, under contract until 2028?"
 - "List the 10 left-backs with the highest PA for me."
-- "Set someone's finishing to 20, then apply it." (needs writes turned on)
+- "Preview setting my striker's finishing to 20, then apply it." (needs writes turned on)
 - "Undo the last change."
 
 ## Read-only by default
