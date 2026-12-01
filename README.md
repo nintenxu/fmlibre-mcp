@@ -17,8 +17,8 @@ editor for FM27. It uses the same build profiles, the same safety checks before 
 ## What you can ask
 
 - "Who are the best U21 strikers with at least 15 finishing and pace, under contract until 2028?"
-- "Show me my squad's injuries and the contracts that run out this season."
-- "Dry-run setting Isak's finishing to 20, then apply it." (needs writes turned on)
+- "List the 10 left-backs with the highest PA for me."
+- "Set someone's finishing to 20, then apply it." (needs writes turned on)
 - "Undo the last change."
 
 ## Read-only by default
@@ -134,8 +134,7 @@ and writes nothing.
 
 If you load another save, the server refuses to write until the AI calls `fm_reload`.
 
-Nation names come from the game itself, in the language FM is set to (Sweden is 瑞典 when FM runs in
-Chinese). The AI can look them up with `fm_list_nations`.
+Nation names come from the game itself, in the language FM is set to. The AI can look them up with `fm_list_nations`.
 
 ## Tools
 
