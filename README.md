@@ -18,6 +18,7 @@ editor for FM27. It uses the same build profiles, the same safety checks before 
 
 - "Who are the best U21 strikers with at least 15 finishing and pace, under contract until 2028?"
 - "List the 10 left-backs with the highest PA for me."
+- "Find left-backs under 23 worth less than £15m, cheapest first."
 - "Preview setting my striker's finishing to 20, then apply it." (needs writes turned on)
 - "Undo the last change."
 
@@ -168,7 +169,7 @@ Nation names come from the game itself, in the language FM is set to. The AI can
 | Group | Tools |
 |---|---|
 | Connect and status | `fm_connect`, `fm_status`, `fm_reload`, `fm_allow_unknown_build` |
-| Search | `fm_search_players`, `fm_search_staff`, `fm_search_clubs`: filters for position, age, CA/PA, nation, club, free agents, contract end, attribute ranges; sorting |
+| Search | `fm_search_players`, `fm_search_staff`, `fm_search_clubs`: filters for position, age, CA/PA, nation, club, free agents, contract end, attribute ranges, transfer value; sorting. Player rows include the transfer value and whether the player is not for sale. |
 | Read | `fm_get_player`, `fm_get_staff`, `fm_get_club`: full profiles. `fm_list_fields`, `fm_read_values`: every editable field, as shown in game (attributes 1–20, dates YYYY-MM-DD, money in pounds) |
 | Write | `fm_set_values`: one player, staff member or club, or up to 1000 at once; `dryRun` previews |
 | Actions | `fm_extend_contract`, `fm_heal_player`, `fm_lift_bans`, `fm_prevent_retirement`, `fm_get_names`, `fm_rename` |
@@ -176,6 +177,11 @@ Nation names come from the game itself, in the language FM is set to. The AI can
 | History | `fm_change_log`, `fm_undo` |
 
 Transfers, staff moves, freezes, national teams and competitions are in the FMLibreEditor app but not here yet.
+
+**Transfer value.** Players' rows and profiles include `transferValue`, the value the game puts on them, in
+pounds: the game's own valuation. It is empty for players who are **not for sale** (`notForSale`)
+and for the few the game gives no value, such as this year's youth intake. A search with a value limit leaves both
+out. `askingPrice` in a profile is a price the club sets itself, which most clubs never do.
 
 ## Safety
 

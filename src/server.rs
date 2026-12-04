@@ -7,9 +7,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fmlibre_core::{
-    ArraySource, Change, ClubFilter, ClubIndex, Entity, Field, Healed, Kind, Lifted, NameChange, NameKind, Nation,
-    PlayerFilter, PlayerIndex, PlayerOrder, RetirementSet, Scale, Session, StaffFilter, StaffIndex, StaffOrder, Target,
-    find_game, nations, sort_players, sort_staff,
+    ArraySource, Change, ClubFilter, ClubIndex, Entity, Field, Healed, Kind, Lifted, NOT_FOR_SALE, NameChange,
+    NameKind, Nation, PlayerFilter, PlayerIndex, PlayerOrder, PlayerSummary, RetirementSet, Scale, Session,
+    StaffFilter, StaffIndex, StaffOrder, Target, find_game, nations, sort_players, sort_staff,
 };
 use fmlibre_mem::Process;
 use serde::Deserialize;
@@ -221,14 +221,35 @@ impl Server {
 
     // ---------------------------------------------------------------- reading
 
-    fn search_players(&self, a: SearchArgs<PlayerFilter, PlayerOrder>) -> Res<Value> {
+    fn search_players(&self, a: SearchArgs<PlayerFilterArgs, PlayerOrderArgs>) -> Res<Value> {
         let conn = self.conn()?;
         let filter = a.filter.unwrap_or_default();
-        let mut hits: Vec<_> = conn.players.search(&a.query).into_iter().filter(|p| filter.matches(p)).collect();
+        let by_value = filter.min_transfer_value.is_some() || filter.max_transfer_value.is_some();
+        let mut hits: Vec<_> = conn
+            .players
+            .search(&a.query)
+            .into_iter()
+            .filter(|p| filter.core.matches(p))
+            .filter(|p| {
+                // A price bound only keeps players the game names a price for: not those not for sale.
+                !by_value
+                    || transfer_value(p).is_some_and(|value| {
+                        filter.min_transfer_value.is_none_or(|min| i64::from(value) >= min)
+                            && filter.max_transfer_value.is_none_or(|max| i64::from(value) <= max)
+                    })
+            })
+            .collect();
         if let Some(order) = a.order {
-            sort_players(&mut hits, order);
+            if order.by.as_deref() == Some("transferValue") {
+                sort_by_value(&mut hits, |p| transfer_value(p).map(i64::from), order.ascending);
+            } else {
+                let order: PlayerOrder =
+                    serde_json::from_value(json!({ "by": order.by, "ascending": order.ascending }))
+                        .map_err(|e| format!("Invalid order: {e}"))?;
+                sort_players(&mut hits, order);
+            }
         }
-        Ok(page(hits, a.limit, a.offset))
+        Ok(page(&hits, a.limit, a.offset, player_row))
     }
 
     fn search_staff(&self, a: SearchArgs<StaffFilter, StaffOrder>) -> Res<Value> {
@@ -238,21 +259,21 @@ impl Server {
         if let Some(order) = a.order {
             sort_staff(&mut hits, order);
         }
-        Ok(page(hits, a.limit, a.offset))
+        Ok(page(&hits, a.limit, a.offset, |s| json!(s)))
     }
 
     fn search_clubs(&self, a: SearchArgs<ClubFilter, ()>) -> Res<Value> {
         let conn = self.conn()?;
         let filter = a.filter.unwrap_or_default();
         let hits: Vec<_> = conn.clubs.search(&a.query).into_iter().filter(|c| filter.matches(c)).collect();
-        Ok(page(hits, a.limit, a.offset))
+        Ok(page(&hits, a.limit, a.offset, |c| json!(c)))
     }
 
     fn get_player(&self, uid: u32) -> Res<Value> {
         let conn = self.conn()?;
         let player = conn.players.get(uid).ok_or_else(|| not_found(Entity::Player, uid))?;
         let details = conn.session.player_details(player).map_err(err)?.ok_or_else(data_changed)?;
-        Ok(json!({ "summary": player, "details": details }))
+        Ok(json!({ "summary": player_row(player), "details": details }))
     }
 
     fn get_staff(&self, uid: u32) -> Res<Value> {
@@ -685,11 +706,43 @@ impl Conn {
 
 // -------------------------------------------------------------------- helpers
 
-fn page<T: serde::Serialize>(hits: Vec<&T>, limit: Option<usize>, offset: Option<usize>) -> Value {
+/// One page of `hits`, each row as `row` writes it.
+fn page<T>(hits: &[&T], limit: Option<usize>, offset: Option<usize>, row: impl Fn(&T) -> Value) -> Value {
     let limit = limit.unwrap_or(25).clamp(1, MOST_ROWS);
     let offset = offset.unwrap_or(0);
-    let rows: Vec<&T> = hits.iter().skip(offset).take(limit).copied().collect();
+    let rows: Vec<Value> = hits.iter().skip(offset).take(limit).map(|hit| row(hit)).collect();
     json!({ "total": hits.len(), "offset": offset, "rows": rows })
+}
+
+/// A player's transfer value in pounds, as the game shows it: none where he is not for sale (the game keeps
+/// [`NOT_FOR_SALE`] for that) or the game keeps no value (-1, as for this year's youth intake). As FMLibreEditor's
+/// own scouting reads it.
+fn known_value(stored: Option<i32>) -> Option<i32> {
+    stored.filter(|&value| value >= 0 && value != NOT_FOR_SALE)
+}
+
+fn transfer_value(p: &PlayerSummary) -> Option<i32> {
+    known_value(p.transfer_value)
+}
+
+/// A search row or profile summary of a player: the core's summary, with what it keeps out of its JSON and an agent
+/// needs for transfers.
+fn player_row(p: &PlayerSummary) -> Value {
+    let mut row = json!(p);
+    row["transferValue"] = json!(transfer_value(p));
+    row["notForSale"] = json!(p.transfer_value == Some(NOT_FOR_SALE));
+    row
+}
+
+/// Sorts `items` by `value`, stably; those without a value go last whichever way.
+fn sort_by_value<T>(items: &mut [T], value: impl Fn(&T) -> Option<i64>, ascending: bool) {
+    items.sort_by(|a, b| match (value(a), value(b)) {
+        (Some(a), Some(b)) if ascending => a.cmp(&b),
+        (Some(a), Some(b)) => b.cmp(&a),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
 }
 
 fn not_found(entity: Entity, uid: u32) -> String {
@@ -825,6 +878,25 @@ struct SearchArgs<F, O> {
     order: Option<O>,
 }
 
+/// The player filter: the core's, and bounds on the transfer value, which the core's leaves out.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlayerFilterArgs {
+    #[serde(flatten)]
+    core: PlayerFilter,
+    min_transfer_value: Option<i64>,
+    max_transfer_value: Option<i64>,
+}
+
+/// The player order: one of the core's sort keys, or transferValue, which this server sorts by itself.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerOrderArgs {
+    by: Option<String>,
+    #[serde(default)]
+    ascending: bool,
+}
+
 #[derive(Deserialize)]
 struct EntityArgs {
     entity: Entity,
@@ -920,6 +992,10 @@ pub fn tool_list() -> Value {
         "nation": { "type": "string", "description": NATION_TEXT }, "club": { "type": "string" }, "clubUid": { "type": "integer" },
         "freeAgents": { "type": "boolean" }, "contractExpiresBy": date,
         "transferListed": { "type": "boolean" }, "loanListed": { "type": "boolean" },
+        "minTransferValue": { "type": "integer", "description": "Pounds. Keeps only players with a transfer value: \
+            none who are not for sale." },
+        "maxTransferValue": { "type": "integer", "description": "Pounds. Keeps only players with a transfer value: \
+            none who are not for sale." },
         "women": { "type": "boolean" }, "attributes": attr_bounds } });
     let staff_filter = json!({ "type": "object", "properties": {
         "job": { "type": "integer" }, "minAge": { "type": "integer" }, "maxAge": { "type": "integer" },
@@ -930,7 +1006,8 @@ pub fn tool_list() -> Value {
         "women": { "type": "boolean" }, "nation": { "type": "string", "description": NATION_TEXT }, "leagueUid": { "type": "integer" },
         "minReputation": { "type": "integer" }, "maxReputation": { "type": "integer" } } });
     let player_order = json!({ "type": "object", "properties": {
-        "by": { "type": "string", "enum": ["currentAbility","potentialAbility","age","name","nation","club","contractExpires"] },
+        "by": { "type": "string", "enum": ["currentAbility","potentialAbility","age","name","nation","club","contractExpires","transferValue"],
+                "description": "transferValue puts players without one (not for sale) last either way." },
         "ascending": { "type": "boolean" } } });
     let staff_order = json!({ "type": "object", "properties": {
         "by": { "type": "string", "enum": ["currentAbility","potentialAbility","age","name","nation","club"] },
@@ -967,8 +1044,8 @@ pub fn tool_list() -> Value {
         tool(
             "fm_search_players",
             "Search players by name and filters; best current ability first unless ordered \
-              otherwise. Rows: uid, name, age, nation, club, positions, contract end, CA, PA. Nation names are in the \
-              game's display language.",
+              otherwise. Rows: uid, name, age, nation, club, positions, contract end, CA, PA, transferValue (pounds; null when \
+              not for sale or unknown) and notForSale. Nation names are in the game's display language.",
             paging(player_filter, Some(player_order)),
             &ro
         ),
@@ -987,7 +1064,9 @@ pub fn tool_list() -> Value {
         tool(
             "fm_get_player",
             "A player's full profile: attributes, positions, personality, contract, injuries, \
-              bans, loan, reputation and more.",
+              bans, loan, reputation and more. summary.transferValue is his value in pounds (what a bid needs to \
+              match), null when he is not for sale (summary.notForSale) or has none; askingPrice is a price his club \
+              sets itself, and is usually null.",
             just_uid.clone(),
             &ro
         ),
@@ -1146,6 +1225,38 @@ mod tests {
             problems(&tool["inputSchema"], name, &mut out);
         }
         assert!(out.is_empty(), "schemas strict clients would refuse:\n{}", out.join("\n"));
+    }
+
+    #[test]
+    fn transfer_values() {
+        assert_eq!(known_value(Some(12_500_000)), Some(12_500_000));
+        assert_eq!(known_value(Some(0)), Some(0));
+        assert_eq!(known_value(Some(NOT_FOR_SALE)), None);
+        assert_eq!(known_value(Some(-1)), None);
+        assert_eq!(known_value(None), None);
+    }
+
+    #[test]
+    fn sorting_by_value_puts_unknown_last() {
+        let mut items = vec![Some(5), None, Some(20), Some(1), None];
+        sort_by_value(&mut items, |v| *v, true);
+        assert_eq!(items, vec![Some(1), Some(5), Some(20), None, None]);
+        sort_by_value(&mut items, |v| *v, false);
+        assert_eq!(items, vec![Some(20), Some(5), Some(1), None, None]);
+    }
+
+    #[test]
+    fn player_filter_takes_value_bounds_beside_the_core_ones() {
+        let filter: PlayerFilterArgs = serde_json::from_value(json!({
+            "maxTransferValue": 20_000_000, "position": "dl", "maxAge": 23,
+            "attributes": [{ "key": "pace", "min": 15 }],
+        }))
+        .unwrap();
+        assert_eq!(filter.max_transfer_value, Some(20_000_000));
+        assert_eq!(filter.min_transfer_value, None);
+        assert_eq!(filter.core.position.as_deref(), Some("dl"));
+        assert_eq!(filter.core.max_age, Some(23));
+        assert_eq!(filter.core.attributes.len(), 1);
     }
 
     #[test]
