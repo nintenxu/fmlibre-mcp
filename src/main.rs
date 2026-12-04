@@ -2,7 +2,8 @@
 //! built on FMLibreEditor's own core: the same build profiles, the same checks before every write, the same undo.
 //! An unofficial community project: not part of FMLibreEditor, and not supported by its maintainer.
 //!
-//! The game is opened read-only unless the user starts the server with --allow-writes or FMLIBRE_MCP_ALLOW_WRITES=1.
+//! The game is opened read-only unless the user starts the server with --allow-writes or FMLIBRE_MCP_ALLOW_WRITES=1
+//! (which the Claude Desktop extension's Allow edits setting sets).
 //!
 //! The protocol is JSON-RPC 2.0, one message per line on stdin and stdout. Nothing but protocol messages is written
 //! to stdout; diagnostics go to stderr.
@@ -23,8 +24,8 @@ fm_search_staff / fm_search_clubs, read them with fm_get_* and fm_read_values, a
 Values are as the game shows them (attributes 1-20, dates YYYY-MM-DD, money in pounds) unless raw is true. Use \
 dryRun on fm_set_values to preview a change, and tell the user what you are about to change before a large edit. \
 Every write is logged; fm_undo takes one back. Changes show in the game once the user presses Continue. Nation names are in the game's display language (fm_list_nations lists them). If the game \
-loads another save, call fm_reload before editing again. Writes are off unless the user started the server \
-with --allow-writes; fm_status says which. Do not edit while the FMLibreEditor app is also editing the same game.";
+loads another save, call fm_reload before editing again. Writes are off unless the user turned on Allow edits \
+(Claude Desktop extension) or started the server with --allow-writes; fm_status says which. Do not edit while the FMLibreEditor app is also editing the same game.";
 
 fn main() {
     let mut server = new_server();

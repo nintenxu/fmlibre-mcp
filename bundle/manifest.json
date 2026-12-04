@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "fmlibre-mcp",
   "display_name": "FM27 live editor (fmlibre-mcp)",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Search, read and edit a running Football Manager 27 save, through FMLibreEditor's core. Unofficial.",
   "long_description": "Lets Claude search players, staff and clubs in your running Football Manager 27 save, read their full profiles, and (only if you turn on **Allow edits**) change values such as attributes, contracts and club finances, with a preview and undo for every change.\n\nBuilt on the core of [FMLibreEditor](https://github.com/tozmoz/FMLibreEditor). This is an unofficial community project, not supported by FMLibreEditor's maintainer.\n\nWhat it touches: the memory of the running FM27 process, and Steam's install record for FM27 (to tell which game build you have). It uses no network and reads no other files.",
   "author": {

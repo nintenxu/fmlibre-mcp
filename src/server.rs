@@ -61,6 +61,12 @@ enum Undo {
 
 type Res<T> = Result<T, String>;
 
+/// How the user turns edits on, for the agent to pass on: in the Claude Desktop extension's settings, or in any
+/// other app's MCP config.
+const HOW_TO_ALLOW_EDITS: &str = "To allow edits, the user turns on Allow edits in the Claude Desktop extension's \
+                                  settings (Settings > Extensions > FM27 live editor), or adds --allow-writes to the \
+                                  server's args in their AI app's MCP config, then restarts the server.";
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -137,9 +143,7 @@ impl Server {
 
     fn refuse_read_only(&self) -> Res<()> {
         if self.read_only {
-            return Err("Writes are off: this server is read-only unless it is started with --allow-writes (or \
-                        FMLIBRE_MCP_ALLOW_WRITES=1) in the MCP client's config. Nothing was written."
-                .into());
+            return Err(format!("Writes are off, so nothing was written. {HOW_TO_ALLOW_EDITS}"));
         }
         Ok(())
     }
@@ -763,11 +767,7 @@ fn describe_field(session: &Session, f: &Field) -> Value {
 fn status_notes(read_only: bool, can_write: bool, s: &Session) -> Vec<String> {
     let mut notes = Vec::new();
     if read_only {
-        notes.push(
-            "Read-only (the default): add --allow-writes to the server's args in the MCP client's config to \
-                    allow edits."
-                .to_owned(),
-        );
+        notes.push(format!("Read-only (the default). {HOW_TO_ALLOW_EDITS}"));
     } else if !can_write {
         notes.push(
             "The game could only be opened for reading. Run the MCP client as the same user as FM \
