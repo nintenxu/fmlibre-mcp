@@ -10,9 +10,11 @@ use fmlibre_core::{
     ATTRIBUTE_GROUPS, ArraySource, AttributeBound, Change, ClubFilter, ClubIndex, Entity, Field, Healed, Kind, Lifted,
     NOT_FOR_SALE, NameChange, NameKind, Nation, PERSONALITY, PlayerFilter, PlayerIndex, PlayerOrder, PlayerSummary,
     RetirementSet, STAFF_ATTRIBUTE_GROUPS, Scale, Session, StaffFilter, StaffIndex, StaffOrder, Target, find_game,
-    nations, sort_players, sort_staff,
+    job_name, nations, sort_players, sort_staff,
 };
 use fmlibre_mem::Process;
+
+use crate::names::{clause_name, concern_kind_name, contract_type_name, squad_status_name};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -280,6 +282,8 @@ impl Server {
         let conn = self.conn()?;
         let player = conn.players.get(uid).ok_or_else(|| not_found(Entity::Player, uid))?;
         let details = conn.session.player_details(player).map_err(err)?.ok_or_else(data_changed)?;
+        let mut details = json!(details);
+        name_player_codes(&mut details);
         Ok(json!({ "summary": player_row(player), "details": details }))
     }
 
@@ -287,6 +291,10 @@ impl Server {
         let conn = self.conn()?;
         let member = conn.staff.get(uid).ok_or_else(|| not_found(Entity::Staff, uid))?;
         let details = conn.session.staff_details(member).map_err(err)?.ok_or_else(data_changed)?;
+        let mut details = json!(details);
+        if let Some(job) = details["contract"]["job"].as_u64() {
+            details["contract"]["jobName"] = json!(u8::try_from(job).ok().and_then(job_name));
+        }
         Ok(json!({ "summary": member, "details": details }))
     }
 
@@ -785,6 +793,26 @@ fn sort_by_value<T>(items: &mut [T], value: impl Fn(&T) -> Option<i64>, ascendin
     });
 }
 
+/// Puts a `name` (or `...Name`) beside each code in a player profile's contract, so neither the agent nor the user
+/// has to guess what a number means. Codes without a known name get null; the number stays.
+fn name_player_codes(details: &mut Value) {
+    let Some(contract) = details.get_mut("contract").and_then(Value::as_object_mut) else { return };
+    let code = |value: Option<&Value>| value.and_then(Value::as_u64);
+    let name = |name: Option<&'static str>| json!(name);
+    let status = code(contract.get("squadStatus")).and_then(|c| u8::try_from(c).ok());
+    contract.insert("squadStatusName".into(), name(status.and_then(squad_status_name)));
+    let kind = code(contract.get("contractType")).and_then(|c| u8::try_from(c).ok());
+    contract.insert("contractTypeName".into(), name(kind.and_then(contract_type_name)));
+    for clause in contract.get_mut("clauses").and_then(Value::as_array_mut).into_iter().flatten() {
+        let kind = code(clause.get("kind")).and_then(|c| u16::try_from(c).ok());
+        clause["name"] = name(kind.and_then(clause_name));
+    }
+    for concern in contract.get_mut("concerns").and_then(Value::as_array_mut).into_iter().flatten() {
+        let kind = code(concern.get("kind")).and_then(|c| u8::try_from(c).ok());
+        concern["kindName"] = name(kind.and_then(concern_kind_name));
+    }
+}
+
 /// Moves the personality bounds out of `bounds`, an attribute filter of `who` (players or staff) whose attributes are
 /// `groups`, and returns them: the core's filter knows attributes only. Refuses a key that is neither, rather than
 /// letting the core's filter match no one without a word.
@@ -1169,8 +1197,9 @@ pub fn tool_list() -> Value {
         ),
         tool(
             "fm_get_player",
-            "A player's full profile: attributes, positions, personality, contract, injuries, \
-              bans, loan, reputation and more. summary.transferValue is his value in pounds (what a bid needs to \
+            "A player's full profile: attributes, positions, personality, contract (squad status, contract type, \
+              clauses and reasons he is unhappy each come with a name beside their code), injuries, bans, loan, \
+              reputation and more. summary.transferValue is his value in pounds (what a bid needs to \
               match), null when he is not for sale (summary.notForSale) or has none; askingPrice is a price his club \
               sets itself, and is usually null.",
             just_uid.clone(),
@@ -1404,6 +1433,29 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("filter.attributes[0].least"), "{error}");
         assert!(check_parameters("fm_status", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn codes_get_names_beside_them() {
+        let mut details = json!({ "contract": {
+            "squadStatus": 4, "contractType": 1,
+            "clauses": [{ "kind": 0, "amount": 25_000_000 }, { "kind": 7 }],
+            "concerns": [{ "kind": 2, "motive": 123 }],
+        } });
+        name_player_codes(&mut details);
+        let contract = &details["contract"];
+        assert_eq!(contract["squadStatus"], 4);
+        assert_eq!(contract["squadStatusName"], "Squad player");
+        assert_eq!(contract["contractTypeName"], "Full-time contract");
+        assert_eq!(contract["clauses"][0]["name"], "Minimum fee release clause");
+        assert_eq!(contract["clauses"][0]["amount"], 25_000_000);
+        assert_eq!(contract["clauses"][1]["name"], Value::Null);
+        assert_eq!(contract["concerns"][0]["kindName"], "Internal");
+        assert_eq!(contract["concerns"][0]["motive"], 123);
+        // A player without a contract is left as he is.
+        let mut free = json!({ "contract": null });
+        name_player_codes(&mut free);
+        assert_eq!(free, json!({ "contract": null }));
     }
 
     #[test]

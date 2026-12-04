@@ -9,6 +9,8 @@
 //! to stdout; diagnostics go to stderr.
 
 #[cfg(any(windows, target_os = "macos"))]
+mod names;
+#[cfg(any(windows, target_os = "macos"))]
 mod server;
 
 use std::io::{BufRead, Write};

@@ -189,6 +189,11 @@ pressure, adaptability, loyalty, sportsmanship, temperament, controversy) as wel
 read from the game for each candidate, so combine it with other filters: a search of every player in the game by
 personality alone can take a few seconds.
 
+**Names beside codes.** Where a profile holds a code (squad status, contract type, contract clauses, staff
+jobs, and whether a reason a player is unhappy is one he has raised or keeps to himself), a name now comes beside
+it, such as `"kind": 0, "name": "Minimum fee release clause"`. The lists of names are FMLibreEditor's, copied from
+v0.5.6. The reasons themselves are still codes for now.
+
 **Mistyped names are refused.** A parameter or attribute the server doesn't know gives an error that lists the
 ones it does, instead of being ignored. So the AI can correct itself rather than report "no results".
 
