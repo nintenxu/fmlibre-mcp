@@ -67,6 +67,9 @@ The server is a local program that your AI app starts by itself, talking [MCP](h
 over stdio. Any app that can run a **local (stdio) MCP server** can use it. In every example below, replace the
 path with where your `fmlibre-mcp.exe` is. Leave out `--allow-writes` to stay read-only.
 
+The examples name the server `fmlibre-mcp`. Earlier versions of this README used `fm27`; a config that still says
+`fm27` keeps working, since the name is only a label in your own config.
+
 After changing an app's config, restart the app.
 
 ### Claude Desktop
@@ -89,7 +92,7 @@ The source is all in this repository.
 ```json
 {
   "mcpServers": {
-    "fm27": {
+    "fmlibre-mcp": {
       "command": "C:\\path\\to\\fmlibre-mcp.exe",
       "args": ["--allow-writes"]
     }
@@ -97,13 +100,13 @@ The source is all in this repository.
 }
 ```
 
-Quit Claude Desktop fully (from the tray) and reopen it. If `fm27` doesn't appear under **Settings →
+Quit Claude Desktop fully (from the tray) and reopen it. If `fmlibre-mcp` doesn't appear under **Settings →
 Developer** after that, use the extension instead (see [Troubleshooting](#troubleshooting)).
 
 ### Claude Code
 
 ```sh
-claude mcp add fm27 -- C:\path\to\fmlibre-mcp.exe --allow-writes
+claude mcp add fmlibre-mcp -- C:\path\to\fmlibre-mcp.exe --allow-writes
 ```
 
 ### ChatGPT desktop app and Codex
@@ -112,7 +115,7 @@ The ChatGPT desktop app, Codex CLI and the Codex IDE extension share one config 
 `%USERPROFILE%\.codex\config.toml` (`~/.codex/config.toml` on macOS). Add:
 
 ```toml
-[mcp_servers.fm27]
+[mcp_servers.fmlibre-mcp]
 command = 'C:\path\to\fmlibre-mcp.exe'
 args = ["--allow-writes"]
 ```
@@ -120,7 +123,7 @@ args = ["--allow-writes"]
 Single quotes keep the backslashes as they are. Or let Codex write it:
 
 ```sh
-codex mcp add fm27 -- C:\path\to\fmlibre-mcp.exe --allow-writes
+codex mcp add fmlibre-mcp -- C:\path\to\fmlibre-mcp.exe --allow-writes
 ```
 
 In the ChatGPT desktop app you can also add it under **Settings → MCP servers**: choose **STDIO**, then give
@@ -133,7 +136,7 @@ Edit `%USERPROFILE%\.gemini\settings.json` (`~/.gemini/settings.json` on macOS):
 ```json
 {
   "mcpServers": {
-    "fm27": {
+    "fmlibre-mcp": {
       "command": "C:\\path\\to\\fmlibre-mcp.exe",
       "args": ["--allow-writes"]
     }
@@ -145,7 +148,7 @@ Type `/mcp` in Gemini CLI to check that the `fm_` tools are listed.
 
 ### Other apps
 
-Most MCP apps take the same three things: a name (`fm27`), the command (the path to `fmlibre-mcp.exe`), and
+Most MCP apps take the same three things: a name (`fmlibre-mcp`), the command (the path to `fmlibre-mcp.exe`), and
 optionally the argument `--allow-writes`. Look for "MCP servers" in the app's settings or docs, and pick the
 local / stdio kind of server.
 

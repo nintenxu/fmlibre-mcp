@@ -20,7 +20,7 @@ if (-not (Test-Path $exe)) { throw "Build failed: $exe not found." }
 
 $server = @{ command = $exe }
 if ($AllowWrites) { $server.args = @("--allow-writes") }
-$json = @{ mcpServers = @{ fm27 = $server } } | ConvertTo-Json -Depth 5
+$json = @{ mcpServers = @{ 'fmlibre-mcp' = $server } } | ConvertTo-Json -Depth 5
 Write-Host ""
 Write-Host "Built: $exe" -ForegroundColor Green
 Write-Host "Add this to your AI app's MCP config (see the README for Claude, ChatGPT/Codex, Gemini CLI and others):"
