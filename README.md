@@ -23,11 +23,24 @@ editor for FM27. It uses the same build profiles, the same safety checks before 
 
 ## Read-only by default
 
-The server opens the game for **reading only**. To let the AI edit, add `--allow-writes` to the server's
-arguments in your MCP client's config, or set the environment variable `FMLIBRE_MCP_ALLOW_WRITES=1`.
+The server opens the game for **reading only**. To let the AI edit, turn on **Allow edits** in the Claude
+Desktop extension's settings, or add `--allow-writes` to the server's arguments in your AI app's config, or set
+the environment variable `FMLIBRE_MCP_ALLOW_WRITES=1`.
 `fm_status` tells the AI which mode it is in.
 
 ## Install
+
+### Download
+
+Each [release](../../releases/latest) has:
+
+- **`fmlibre-mcp.mcpb`**: a Claude Desktop extension, the easiest way to install it in Claude Desktop
+  ([see below](#claude-desktop)). It holds both the Windows and the macOS server.
+- **`fmlibre-mcp-windows-x64.exe`** and **`fmlibre-mcp-macos-arm64`**: the server on its own, for any other AI
+  app. Save it anywhere; the setup below points your app at it. The macOS build is for Apple silicon Macs.
+
+The files are not code-signed, so Windows SmartScreen or your antivirus may warn about them. Building from
+source avoids that.
 
 ### Build from source (Windows)
 
@@ -56,7 +69,20 @@ After changing an app's config, restart the app.
 
 ### Claude Desktop
 
-**Settings → Developer → Edit Config**, then add:
+**Easiest: install the extension.**
+
+1. Download `fmlibre-mcp.mcpb` from the [latest release](../../releases/latest).
+2. Double-click it, or in Claude Desktop go to **Settings → Extensions → Advanced settings → Install
+   Extension** and pick the file.
+3. Edits are off by default. To let Claude change your save, open the extension's settings and turn on
+   **Allow edits**.
+
+Claude Desktop warns that extensions can access everything on your computer. That warning is the same for every
+extension. This one reads and (with **Allow edits** on) writes the memory of the running FM27 process, and reads
+Steam's install record for FM27 to tell which game build you have. It uses no network and opens no other files.
+The source is all in this repository.
+
+**Or add it by hand** in **Settings → Developer → Edit Config**:
 
 ```json
 {
@@ -69,7 +95,8 @@ After changing an app's config, restart the app.
 }
 ```
 
-Quit Claude Desktop fully (from the tray) and reopen it.
+Quit Claude Desktop fully (from the tray) and reopen it. If `fm27` doesn't appear under **Settings →
+Developer** after that, use the extension instead (see [Troubleshooting](#troubleshooting)).
 
 ### Claude Code
 
@@ -168,6 +195,7 @@ Transfers, staff moves, freezes, national teams and competitions are in the FMLi
 
 | fmlibre-mcp | FMLibreEditor core | Game builds with a profile | Tested on |
 |---|---|---|---|
+| 0.1.2 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | not yet |
 | 0.1.1 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | Windows, Steam build 26797085 |
 | 0.1.0 | v0.5.4 | Steam 26620374 | Windows, Steam build 26620374 |
 
@@ -178,6 +206,28 @@ FMLibreEditor's core has no API stability promise. Updating to a new tag means m
 `Cargo.toml`, fixing anything that changed, and testing against the game.
 
 Not tested yet: Game Pass and macOS.
+
+## Troubleshooting
+
+**Claude Desktop on Windows ignores the config file.** The installer from claude.ai installs Claude Desktop as
+an MSIX package. That build keeps its files in a different place
+(`%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Roaming\Claude\`), and on some installs it doesn't start
+servers from `claude_desktop_config.json` at all: nothing shows under **Settings → Developer** and no log is
+written. Install the `.mcpb` extension instead, which works on these installs.
+
+**The extension is installed but its server doesn't start (Windows).** On some fresh MSIX installs, Claude
+Desktop gives the server a path that only exists inside its own package. To fix it, quit Claude Desktop, run
+this once in PowerShell, then install the extension again:
+
+```powershell
+New-Item -ItemType Directory -Path "$env:APPDATA\Claude\Claude Extensions" -Force
+```
+
+**`fm_status` says the game is opened read-only, but Allow edits is on.** Run Claude (or your AI app) as the same
+Windows user as FM27. The Game Pass build of FM27 may need the AI app to run as administrator.
+
+**`fm_status` says the build has no profile.** FM27 has been updated and this server hasn't caught up yet. It can
+still read; edits come back with the next release.
 
 ## Credits and license
 

@@ -90,6 +90,13 @@ fn handle(server: &mut Server, message: Value) -> Option<Value> {
     })
 }
 
+/// Whether a switch's text turns it on. Only a clear yes does: Claude Desktop extensions pass an unticked checkbox as
+/// "false", which must leave writes off.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn switched_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
 fn ok_reply(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
@@ -105,7 +112,7 @@ type Server = server::Server;
 fn new_server() -> Server {
     // Read-only unless the user turns writes on, with --allow-writes or FMLIBRE_MCP_ALLOW_WRITES=1.
     let by_flag = std::env::args().skip(1).any(|a| a == "--allow-writes");
-    let by_env = std::env::var("FMLIBRE_MCP_ALLOW_WRITES").is_ok_and(|v| !v.is_empty() && v != "0");
+    let by_env = std::env::var("FMLIBRE_MCP_ALLOW_WRITES").is_ok_and(|v| switched_on(&v));
     server::Server::new(!(by_flag || by_env))
 }
 
@@ -136,4 +143,19 @@ fn tool_list() -> Value {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn call_tool(_: &mut Server, _: &str, _: Value) -> Result<Value, String> {
     Err("fmlibre-mcp only works on Windows and macOS, where Football Manager 27 runs.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::switched_on;
+
+    #[test]
+    fn only_a_clear_yes_turns_writes_on() {
+        for on in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(switched_on(on), "{on:?} should turn writes on");
+        }
+        for off in ["", "0", "false", "False", "no", "off", "${user_config.allow_writes}", "2"] {
+            assert!(!switched_on(off), "{off:?} should leave writes off");
+        }
+    }
 }
