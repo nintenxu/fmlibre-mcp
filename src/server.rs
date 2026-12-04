@@ -1199,8 +1199,8 @@ pub fn tool_list() -> Value {
             "fm_get_player",
             "A player's full profile: attributes, positions, personality, contract (squad status, contract type, \
               clauses and reasons he is unhappy each come with a name beside their code), injuries, bans, loan, \
-              reputation and more. summary.transferValue is his value in pounds (what a bid needs to \
-              match), null when he is not for sale (summary.notForSale) or has none; askingPrice is a price his club \
+              reputation and more. summary.transferValue is his value in pounds (the game's own \
+              valuation), null when he is not for sale (summary.notForSale) or has none; askingPrice is a price his club \
               sets itself, and is usually null.",
             just_uid.clone(),
             &ro
