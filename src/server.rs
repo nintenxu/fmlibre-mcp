@@ -7,9 +7,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fmlibre_core::{
-    ArraySource, Change, ClubFilter, ClubIndex, Entity, Field, Healed, Kind, Lifted, NOT_FOR_SALE, NameChange,
-    NameKind, Nation, PlayerFilter, PlayerIndex, PlayerOrder, PlayerSummary, RetirementSet, Scale, Session,
-    StaffFilter, StaffIndex, StaffOrder, Target, find_game, nations, sort_players, sort_staff,
+    ATTRIBUTE_GROUPS, ArraySource, AttributeBound, Change, ClubFilter, ClubIndex, Entity, Field, Healed, Kind, Lifted,
+    NOT_FOR_SALE, NameChange, NameKind, Nation, PERSONALITY, PlayerFilter, PlayerIndex, PlayerOrder, PlayerSummary,
+    RetirementSet, STAFF_ATTRIBUTE_GROUPS, Scale, Session, StaffFilter, StaffIndex, StaffOrder, Target, find_game,
+    nations, sort_players, sort_staff,
 };
 use fmlibre_mem::Process;
 use serde::Deserialize;
@@ -85,6 +86,8 @@ impl Server {
     }
 
     pub fn call(&mut self, name: &str, a: Value) -> Res<Value> {
+        // A misspelt parameter would otherwise be dropped without a word, and a filter quietly not applied.
+        check_parameters(name, &a)?;
         // Connect on first use, so that an agent can go straight to a search. fm_status tries too, but reports a
         // failure as its answer (the game not running, no save loaded) rather than as an error.
         if self.conn.is_none() {
@@ -223,9 +226,10 @@ impl Server {
 
     fn search_players(&self, a: SearchArgs<PlayerFilterArgs, PlayerOrderArgs>) -> Res<Value> {
         let conn = self.conn()?;
-        let filter = a.filter.unwrap_or_default();
+        let mut filter = a.filter.unwrap_or_default();
+        let personality = take_personality(&mut filter.core.attributes, ATTRIBUTE_GROUPS, "players")?;
         let by_value = filter.min_transfer_value.is_some() || filter.max_transfer_value.is_some();
-        let mut hits: Vec<_> = conn
+        let hits: Vec<_> = conn
             .players
             .search(&a.query)
             .into_iter()
@@ -239,6 +243,7 @@ impl Server {
                     })
             })
             .collect();
+        let mut hits = conn.keep_personality(hits, Entity::Player, &personality, |p| p.target())?;
         if let Some(order) = a.order {
             if order.by.as_deref() == Some("transferValue") {
                 sort_by_value(&mut hits, |p| transfer_value(p).map(i64::from), order.ascending);
@@ -254,8 +259,10 @@ impl Server {
 
     fn search_staff(&self, a: SearchArgs<StaffFilter, StaffOrder>) -> Res<Value> {
         let conn = self.conn()?;
-        let filter = a.filter.unwrap_or_default();
-        let mut hits: Vec<_> = conn.staff.search(&a.query).into_iter().filter(|s| filter.matches(s)).collect();
+        let mut filter = a.filter.unwrap_or_default();
+        let personality = take_personality(&mut filter.attributes, STAFF_ATTRIBUTE_GROUPS, "staff")?;
+        let hits: Vec<_> = conn.staff.search(&a.query).into_iter().filter(|s| filter.matches(s)).collect();
+        let mut hits = conn.keep_personality(hits, Entity::Staff, &personality, |s| s.target())?;
         if let Some(order) = a.order {
             sort_staff(&mut hits, order);
         }
@@ -531,6 +538,39 @@ impl Conn {
         .ok_or_else(|| not_found(entity, uid))
     }
 
+    /// The `hits` whose personality keeps to `bounds`. Personality is not in the lists read at connection, so it is
+    /// read from the game for each hit; one that cannot be read now (moved, or gone) is left out.
+    fn keep_personality<'a, T>(
+        &self,
+        hits: Vec<&'a T>,
+        entity: Entity,
+        bounds: &[AttributeBound],
+        target: impl Fn(&T) -> Target,
+    ) -> Res<Vec<&'a T>> {
+        if bounds.is_empty() {
+            return Ok(hits);
+        }
+        let fields: Vec<Field> = bounds
+            .iter()
+            .map(|b| self.session.field(entity, &format!("personality.{}", b.key)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("Personality cannot be searched on this game build: {e}"))?;
+        Ok(hits
+            .into_iter()
+            .filter(|hit| {
+                let Ok(values) = self.session.read_fields(&target(hit), &fields) else { return false };
+                bounds.iter().zip(&fields).zip(values).all(|((bound, field), value)| match value {
+                    Some(value) if value > 0 && field.is_plausible(value) => {
+                        let shown = field.scale.shown(value);
+                        bound.min.is_none_or(|min| shown >= i64::from(min))
+                            && bound.max.is_none_or(|max| shown <= i64::from(max))
+                    }
+                    _ => false,
+                })
+            })
+            .collect())
+    }
+
     fn nations(&self) -> Vec<Nation> {
         let players = self.players.iter().map(|p| (p.nation_address, p.nation.as_deref(), p.nation_uid));
         let staff = self.staff.iter().map(|s| (s.nation_address, s.nation.as_deref(), s.nation_uid));
@@ -743,6 +783,66 @@ fn sort_by_value<T>(items: &mut [T], value: impl Fn(&T) -> Option<i64>, ascendin
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
     });
+}
+
+/// Moves the personality bounds out of `bounds`, an attribute filter of `who` (players or staff) whose attributes are
+/// `groups`, and returns them: the core's filter knows attributes only. Refuses a key that is neither, rather than
+/// letting the core's filter match no one without a word.
+fn take_personality(
+    bounds: &mut Vec<AttributeBound>,
+    groups: &[(&str, &[&str])],
+    who: &str,
+) -> Res<Vec<AttributeBound>> {
+    let attributes = || groups.iter().flat_map(|(_, keys)| keys.iter().copied());
+    if let Some(unknown) =
+        bounds.iter().find(|b| !PERSONALITY.contains(&b.key.as_str()) && !attributes().any(|k| k == b.key))
+    {
+        return Err(format!(
+            "Unknown attribute {:?} in filter.attributes. Attributes of {who}: {}. Personality: {}.",
+            unknown.key,
+            attributes().collect::<Vec<_>>().join(", "),
+            PERSONALITY.join(", "),
+        ));
+    }
+    let (personality, rest) = std::mem::take(bounds).into_iter().partition(|b| PERSONALITY.contains(&b.key.as_str()));
+    *bounds = rest;
+    Ok(personality)
+}
+
+/// Refuses parameters that `tool`'s input schema does not name, at any depth, listing the ones it does.
+fn check_parameters(tool: &str, args: &Value) -> Res<()> {
+    let tools = tool_list();
+    let Some(schema) = tools.as_array().into_iter().flatten().find(|t| t["name"] == tool) else { return Ok(()) };
+    let mut problems = Vec::new();
+    unknown_parameters(args, &schema["inputSchema"], "", &mut problems);
+    if problems.is_empty() { Ok(()) } else { Err(problems.join(" ")) }
+}
+
+fn unknown_parameters(value: &Value, schema: &Value, at: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            let Some(known) = schema.get("properties").and_then(Value::as_object) else { return };
+            for (key, sub) in map {
+                let path = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
+                match known.get(key) {
+                    Some(sub_schema) => unknown_parameters(sub, sub_schema, &path, out),
+                    None => {
+                        let names: Vec<&str> = known.keys().map(String::as_str).collect();
+                        let place = if at.is_empty() { "this tool".to_owned() } else { at.to_owned() };
+                        out.push(format!("Unknown parameter {path}: {place} takes {}.", names.join(", ")));
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item) = schema.get("items") {
+                for (i, sub) in items.iter().enumerate() {
+                    unknown_parameters(sub, item, &format!("{at}[{i}]"), out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn not_found(entity: Entity, uid: u32) -> String {
@@ -962,13 +1062,19 @@ pub fn tool_list() -> Value {
     let entity = json!({ "type": "string", "enum": ["player", "staff", "club"] });
     let person = json!({ "type": "string", "enum": ["player", "staff"], "description": "player when left out" });
     let uid = json!({ "type": "integer", "minimum": 0, "description": "The uid from a search result." });
-    let attr_bounds = json!({
-        "type": "array",
-        "description": "Bounds on attributes as shown in game (1-20), all of which must hold.",
-        "items": { "type": "object", "properties": {
-            "key": { "type": "string", "description": "e.g. finishing, pace, determination (staff: tactical, man_management...)" },
-            "min": { "type": "integer" }, "max": { "type": "integer" } }, "required": ["key"] }
-    });
+    let bounds = |groups: &[(&str, &[&str])]| {
+        let keys: Vec<&str> = groups.iter().flat_map(|(_, keys)| keys.iter().copied()).chain(PERSONALITY).collect();
+        json!({
+            "type": "array",
+            "description": "Bounds on attributes and personality as shown in game (1-20), all of which must hold. \
+                Personality (professionalism, ambition...) is read from the game per candidate: combine it with other \
+                filters, or a search of everyone can take a few seconds.",
+            "items": { "type": "object", "properties": {
+                "key": { "type": "string", "enum": keys },
+                "min": { "type": "integer", "minimum": 1, "maximum": 20 },
+                "max": { "type": "integer", "minimum": 1, "maximum": 20 } }, "required": ["key"] }
+        })
+    };
     let date = json!({ "type": "object", "description": "A date", "properties": {
         "year": { "type": "integer" }, "month": { "type": "integer" }, "day": { "type": "integer" } } });
     let paging = |filter: Value, order: Option<Value>| {
@@ -996,12 +1102,12 @@ pub fn tool_list() -> Value {
             none who are not for sale." },
         "maxTransferValue": { "type": "integer", "description": "Pounds. Keeps only players with a transfer value: \
             none who are not for sale." },
-        "women": { "type": "boolean" }, "attributes": attr_bounds } });
+        "women": { "type": "boolean" }, "attributes": bounds(ATTRIBUTE_GROUPS) } });
     let staff_filter = json!({ "type": "object", "properties": {
         "job": { "type": "integer" }, "minAge": { "type": "integer" }, "maxAge": { "type": "integer" },
         "minCurrentAbility": { "type": "integer" }, "minPotentialAbility": { "type": "integer" },
         "nation": { "type": "string", "description": NATION_TEXT }, "club": { "type": "string" }, "unemployed": { "type": "boolean" },
-        "contractExpiresBy": date, "women": { "type": "boolean" }, "attributes": attr_bounds } });
+        "contractExpiresBy": date, "women": { "type": "boolean" }, "attributes": bounds(STAFF_ATTRIBUTE_GROUPS) } });
     let club_filter = json!({ "type": "object", "properties": {
         "women": { "type": "boolean" }, "nation": { "type": "string", "description": NATION_TEXT }, "leagueUid": { "type": "integer" },
         "minReputation": { "type": "integer" }, "maxReputation": { "type": "integer" } } });
@@ -1257,6 +1363,47 @@ mod tests {
         assert_eq!(filter.core.position.as_deref(), Some("dl"));
         assert_eq!(filter.core.max_age, Some(23));
         assert_eq!(filter.core.attributes.len(), 1);
+    }
+
+    fn bound(key: &str) -> AttributeBound {
+        AttributeBound { key: key.to_owned(), min: Some(15), max: None }
+    }
+
+    #[test]
+    fn personality_bounds_are_taken_out_of_the_core_filter() {
+        let mut bounds = vec![bound("finishing"), bound("professionalism"), bound("determination"), bound("ambition")];
+        let personality = take_personality(&mut bounds, ATTRIBUTE_GROUPS, "players").unwrap();
+        let keys = |b: &[AttributeBound]| b.iter().map(|b| b.key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&personality), ["professionalism", "ambition"]);
+        assert_eq!(keys(&bounds), ["finishing", "determination"]);
+    }
+
+    #[test]
+    fn unknown_attributes_are_refused_with_the_known_ones() {
+        let mut bounds = vec![bound("pace"), bound("professionalsm")];
+        let error = take_personality(&mut bounds, ATTRIBUTE_GROUPS, "players").unwrap_err();
+        assert!(error.contains("\"professionalsm\""), "{error}");
+        assert!(error.contains("finishing") && error.contains("professionalism"), "{error}");
+        // A player attribute is not a staff one.
+        let mut bounds = vec![bound("finishing")];
+        assert!(take_personality(&mut bounds, STAFF_ATTRIBUTE_GROUPS, "staff").is_err());
+    }
+
+    #[test]
+    fn unknown_parameters_are_refused_at_any_depth() {
+        let ok = json!({ "query": "x", "filter": { "maxAge": 21, "attributes": [{ "key": "pace", "min": 15 }] } });
+        assert!(check_parameters("fm_search_players", &ok).is_ok());
+        let error = check_parameters("fm_search_players", &json!({ "filter": { "maxValue": 5 } })).unwrap_err();
+        assert!(error.contains("filter.maxValue") && error.contains("maxTransferValue"), "{error}");
+        let error = check_parameters("fm_search_players", &json!({ "sortBy": "age" })).unwrap_err();
+        assert!(error.contains("sortBy") && error.contains("order"), "{error}");
+        let error = check_parameters(
+            "fm_search_staff",
+            &json!({ "filter": { "attributes": [{ "key": "tactical", "least": 3 }] } }),
+        )
+        .unwrap_err();
+        assert!(error.contains("filter.attributes[0].least"), "{error}");
+        assert!(check_parameters("fm_status", &json!({})).is_ok());
     }
 
     #[test]
