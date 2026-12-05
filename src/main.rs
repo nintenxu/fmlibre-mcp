@@ -80,7 +80,8 @@ fn handle(server: &mut Server, message: Value) -> Option<Value> {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let (text, is_error) = match call_tool(server, &name, args) {
-                Ok(value) => (serde_json::to_string_pretty(&value).unwrap_or_default(), false),
+                // Compact: indentation would only cost the agent tokens.
+                Ok(value) => (serde_json::to_string(&value).unwrap_or_default(), false),
                 Err(message) => (message, true),
             };
             ok_reply(id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))

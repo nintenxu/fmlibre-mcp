@@ -207,6 +207,7 @@ empty when he isn't on loan. Both read each player's loan from the game.
 **Short profiles.** `fm_get_player` and `fm_get_staff` return one object, with attributes as their 1-20 values.
 An outfield player's goalkeeping attributes are left out. With `raw`, attributes come as stored (0-100) beside
 their 1-20 values, goalkeeping ones included.
+All tools answer in compact JSON, without indentation, which the AI reads just as well in less space.
 
 **Names beside codes.** Where a profile holds a code (squad status, contract type, contract clauses, staff
 jobs, and whether a reason a player is unhappy is one he has raised or keeps to himself), a name now comes beside
