@@ -204,6 +204,10 @@ out on loan, but not players on loan at it from other clubs. (`clubUid` finds ev
 loanees included.) Player rows include `loan`, saying who owns the player and where he is on loan until when, or
 empty when he isn't on loan. Both read each player's loan from the game.
 
+**Short profiles.** `fm_get_player` and `fm_get_staff` return one object, with attributes as their 1-20 values.
+An outfield player's goalkeeping attributes are left out. With `raw`, attributes come as stored (0-100) beside
+their 1-20 values, goalkeeping ones included.
+
 **Names beside codes.** Where a profile holds a code (squad status, contract type, contract clauses, staff
 jobs, and whether a reason a player is unhappy is one he has raised or keeps to himself), a name now comes beside
 it, such as `"kind": 0, "name": "Minimum fee release clause"`. The lists of names are FMLibreEditor's, copied from

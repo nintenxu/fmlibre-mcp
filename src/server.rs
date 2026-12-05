@@ -119,8 +119,8 @@ impl Server {
             "fm_search_players" => self.search_players(args(a)?),
             "fm_search_staff" => self.search_staff(args(a)?),
             "fm_search_clubs" => self.search_clubs(args(a)?),
-            "fm_get_player" => self.get_player(args::<Uid>(a)?.uid),
-            "fm_get_staff" => self.get_staff(args::<Uid>(a)?.uid),
+            "fm_get_player" => self.get_player(args(a)?),
+            "fm_get_staff" => self.get_staff(args(a)?),
             "fm_get_club" => self.get_club(args::<Uid>(a)?.uid),
             "fm_list_nations" => self.list_nations(args(a)?),
             "fm_list_fields" => self.list_fields(args(a)?),
@@ -293,31 +293,40 @@ impl Server {
         Ok(page(&hits, a.limit, a.offset, |c| json!(c)))
     }
 
-    fn get_player(&self, uid: u32) -> Res<Value> {
+    /// A player's profile, in one object: the core's details (which hold his summary), with what a search row adds.
+    fn get_player(&self, a: ProfileArgs) -> Res<Value> {
         let conn = self.conn()?;
-        let player = conn.players.get(uid).ok_or_else(|| not_found(Entity::Player, uid))?;
+        let player = conn.players.get(a.uid).ok_or_else(|| not_found(Entity::Player, a.uid))?;
         let details = conn.session.player_details(player).map_err(err)?.ok_or_else(data_changed)?;
-        let mut details = json!(details);
-        name_player_codes(&mut details);
-        Ok(json!({ "summary": conn.player_row(player), "details": details }))
+        let mut profile = json!(details);
+        name_player_codes(&mut profile);
+        let row = conn.player_row(player);
+        // The details' own loan is fuller than the row's, so it stays.
+        for key in ["transferValue", "notForSale", "secondNations"] {
+            profile[key] = row[key].clone();
+        }
+        let goalkeeper = player.positions.contains(&"gk");
+        shorten_attributes(&mut profile, a.raw, if goalkeeper { &[] } else { goalkeeping_attributes() });
+        Ok(profile)
     }
 
-    fn get_staff(&self, uid: u32) -> Res<Value> {
+    fn get_staff(&self, a: ProfileArgs) -> Res<Value> {
         let conn = self.conn()?;
-        let member = conn.staff.get(uid).ok_or_else(|| not_found(Entity::Staff, uid))?;
+        let member = conn.staff.get(a.uid).ok_or_else(|| not_found(Entity::Staff, a.uid))?;
         let details = conn.session.staff_details(member).map_err(err)?.ok_or_else(data_changed)?;
-        let mut details = json!(details);
-        if let Some(job) = details["contract"]["job"].as_u64() {
-            details["contract"]["jobName"] = json!(u8::try_from(job).ok().and_then(job_name));
+        let mut profile = json!(details);
+        if let Some(job) = profile["contract"]["job"].as_u64() {
+            profile["contract"]["jobName"] = json!(u8::try_from(job).ok().and_then(job_name));
         }
-        Ok(json!({ "summary": member, "details": details }))
+        shorten_attributes(&mut profile, a.raw, &[]);
+        Ok(profile)
     }
 
     fn get_club(&self, uid: u32) -> Res<Value> {
         let conn = self.conn()?;
         let club = conn.clubs.get(uid).ok_or_else(|| not_found(Entity::Club, uid))?;
         let details = conn.session.club_details(club).map_err(err)?.ok_or_else(data_changed)?;
-        Ok(json!({ "summary": club, "details": details }))
+        Ok(json!(details))
     }
 
     fn list_nations(&self, a: QueryArgs) -> Res<Value> {
@@ -857,6 +866,26 @@ fn sort_by_value<T>(items: &mut [T], value: impl Fn(&T) -> Option<i64>, ascendin
     });
 }
 
+/// The goalkeeping attributes, which say nothing about an outfield player.
+fn goalkeeping_attributes() -> &'static [&'static str] {
+    ATTRIBUTE_GROUPS.iter().find(|(group, _)| *group == "goalkeeping").map_or(&[], |(_, keys)| keys)
+}
+
+/// Makes a profile's attributes plain values as FM shows them (1-20), and leaves out those in `drop`; with `raw`,
+/// leaves them all as the core gives them, stored value beside shown one.
+fn shorten_attributes(profile: &mut Value, raw: bool, drop: &[&str]) {
+    if raw {
+        return;
+    }
+    let Some(attributes) = profile.get_mut("attributes").and_then(Value::as_object_mut) else { return };
+    attributes.retain(|key, _| !drop.contains(&key.as_str()));
+    for value in attributes.values_mut() {
+        if let Some(shown) = value.get("value").cloned() {
+            *value = shown;
+        }
+    }
+}
+
 /// Puts a `name` (or `...Name`) beside each code in a player profile's contract, so neither the agent nor the user
 /// has to guess what a number means. Codes without a known name get null; the number stays.
 fn name_player_codes(details: &mut Value) {
@@ -1049,6 +1078,13 @@ struct Uid {
 }
 
 #[derive(Deserialize)]
+struct ProfileArgs {
+    uid: u32,
+    #[serde(default)]
+    raw: bool,
+}
+
+#[derive(Deserialize)]
 struct UndoArgs {
     id: usize,
 }
@@ -1221,6 +1257,9 @@ pub fn tool_list() -> Value {
         "by": { "type": "string", "enum": ["currentAbility","potentialAbility","age","name","nation","club"] },
         "ascending": { "type": "boolean" } } });
     let just_uid = json!({ "type": "object", "properties": { "uid": uid }, "required": ["uid"] });
+    let profile = json!({ "type": "object", "properties": { "uid": uid,
+        "raw": { "type": "boolean", "description": "Attributes as stored (0-100) beside their 1-20 values, and a \
+            player's goalkeeping attributes even if he is not a goalkeeper." } }, "required": ["uid"] });
     let ro = json!({ "readOnlyHint": true });
     let rw = json!({ "readOnlyHint": false, "destructiveHint": true });
 
@@ -1274,13 +1313,19 @@ pub fn tool_list() -> Value {
             "fm_get_player",
             "A player's full profile: attributes, positions, personality, contract (squad status, contract type, \
               clauses and reasons he is unhappy each come with a name beside their code), injuries, bans, loan, \
-              reputation and more. summary.transferValue is his value in pounds (the game's own \
-              valuation), null when he is not for sale (summary.notForSale) or has none; askingPrice is a price his club \
+              reputation and more, in one object. Attributes are 1-20 values; an outfield player's goalkeeping \
+              attributes are left out (raw gives both). transferValue is his value in pounds (the game's own \
+              valuation), null when he is not for sale (notForSale) or has none; askingPrice is a price his club \
               sets itself, and is usually null.",
-            just_uid.clone(),
+            profile.clone(),
             &ro
         ),
-        tool("fm_get_staff", "A member of staff's full profile.", just_uid.clone(), &ro),
+        tool(
+            "fm_get_staff",
+            "A member of staff's full profile, in one object; attributes as 1-20 values (raw gives the stored ones too).",
+            profile,
+            &ro,
+        ),
         tool(
             "fm_get_club",
             "A club's profile: finances, stadium, reputation, facilities and more.",
@@ -1536,6 +1581,23 @@ mod tests {
         let mut free = json!({ "contract": null });
         name_player_codes(&mut free);
         assert_eq!(free, json!({ "contract": null }));
+    }
+
+    #[test]
+    fn attributes_become_plain_values() {
+        let full = json!({ "attributes": {
+            "finishing": { "raw": 90, "value": 18 }, "handling": { "raw": 5, "value": 1 },
+        }, "name": "X" });
+        let mut profile = full.clone();
+        shorten_attributes(&mut profile, false, goalkeeping_attributes());
+        assert_eq!(profile, json!({ "attributes": { "finishing": 18 }, "name": "X" }));
+        let mut keeper = full.clone();
+        shorten_attributes(&mut keeper, false, &[]);
+        assert_eq!(keeper["attributes"], json!({ "finishing": 18, "handling": 1 }));
+        let mut raw = full.clone();
+        shorten_attributes(&mut raw, true, goalkeeping_attributes());
+        assert_eq!(raw, full);
+        assert!(goalkeeping_attributes().contains(&"reflexes") && !goalkeeping_attributes().contains(&"pace"));
     }
 
     #[test]
