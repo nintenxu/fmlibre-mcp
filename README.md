@@ -235,7 +235,8 @@ ones it does, instead of being ignored. So the AI can correct itself rather than
 
 | fmlibre-mcp | FMLibreEditor core | Game builds with a profile | Tested on |
 |---|---|---|---|
-| 0.1.3 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | not yet |
+| 0.1.4 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | Windows, Steam build 26797085 |
+| 0.1.3 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | Windows, Steam build 26797085 |
 | 0.1.2 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | Windows, Steam build 26797085 (Claude Desktop extension, MSIX install) |
 | 0.1.1 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | Windows, Steam build 26797085 |
 | 0.1.0 | v0.5.4 | Steam 26620374 | Windows, Steam build 26620374 |
