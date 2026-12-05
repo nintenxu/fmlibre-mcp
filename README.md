@@ -20,6 +20,7 @@ editor for FM27. It uses the same build profiles, the same safety checks before 
 - "List the 10 left-backs with the highest PA for me."
 - "Find left-backs under 23 worth less than £15m, cheapest first."
 - "Which of my under-19s have professionalism and determination of 15 or more?"
+- "Find right-backs under 25 with a Spanish or Portuguese passport, including second nationalities."
 - "Preview setting my striker's finishing to 20, then apply it." (needs writes turned on)
 - "Undo the last change."
 
@@ -191,6 +192,11 @@ out. `askingPrice` in a profile is a price the club sets itself, which most club
 pressure, adaptability, loyalty, sportsmanship, temperament, controversy) as well as on attributes. Personality is
 read from the game for each candidate, so combine it with other filters: a search of every player in the game by
 personality alone can take a few seconds.
+
+**Second nationalities.** Player rows include `secondNations`, the nationalities a player holds besides his
+first, for questions such as EU or national-team eligibility. With `includeSecondNationalities`, the `nation`
+filter matches them too. Like personality, they are read from the game per player, so combine that filter with
+others.
 
 **Names beside codes.** Where a profile holds a code (squad status, contract type, contract clauses, staff
 jobs, and whether a reason a player is unhappy is one he has raised or keeps to himself), a name now comes beside

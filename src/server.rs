@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fmlibre_core::{
     ATTRIBUTE_GROUPS, ArraySource, AttributeBound, Change, ClubFilter, ClubIndex, Entity, Field, Healed, Kind, Lifted,
     NOT_FOR_SALE, NameChange, NameKind, Nation, PERSONALITY, PlayerFilter, PlayerIndex, PlayerOrder, PlayerSummary,
-    RetirementSet, STAFF_ATTRIBUTE_GROUPS, Scale, Session, StaffFilter, StaffIndex, StaffOrder, Target, find_game,
-    job_name, nations, sort_players, sort_staff,
+    RetirementSet, STAFF_ATTRIBUTE_GROUPS, Scale, Session, StaffFilter, StaffIndex, StaffOrder, Target, Tie, find_game,
+    fold, job_name, nations, sort_players, sort_staff,
 };
 use fmlibre_mem::Process;
 
@@ -230,6 +230,8 @@ impl Server {
         let conn = self.conn()?;
         let mut filter = a.filter.unwrap_or_default();
         let personality = take_personality(&mut filter.core.attributes, ATTRIBUTE_GROUPS, "players")?;
+        // With second nationalities, the nation is matched here, after the core's filter: it reads only main ones.
+        let any_nation = if filter.include_second_nationalities { filter.core.nation.take() } else { None };
         let by_value = filter.min_transfer_value.is_some() || filter.max_transfer_value.is_some();
         let hits: Vec<_> = conn
             .players
@@ -245,7 +247,11 @@ impl Server {
                     })
             })
             .collect();
-        let mut hits = conn.keep_personality(hits, Entity::Player, &personality, |p| p.target())?;
+        let hits = conn.keep_personality(hits, Entity::Player, &personality, |p| p.target())?;
+        let mut hits = match any_nation.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(nation) => conn.keep_nationality(hits, nation),
+            None => hits,
+        };
         if let Some(order) = a.order {
             if order.by.as_deref() == Some("transferValue") {
                 sort_by_value(&mut hits, |p| transfer_value(p).map(i64::from), order.ascending);
@@ -256,7 +262,7 @@ impl Server {
                 sort_players(&mut hits, order);
             }
         }
-        Ok(page(&hits, a.limit, a.offset, player_row))
+        Ok(page(&hits, a.limit, a.offset, |p| conn.player_row(p)))
     }
 
     fn search_staff(&self, a: SearchArgs<StaffFilter, StaffOrder>) -> Res<Value> {
@@ -284,7 +290,7 @@ impl Server {
         let details = conn.session.player_details(player).map_err(err)?.ok_or_else(data_changed)?;
         let mut details = json!(details);
         name_player_codes(&mut details);
-        Ok(json!({ "summary": player_row(player), "details": details }))
+        Ok(json!({ "summary": conn.player_row(player), "details": details }))
     }
 
     fn get_staff(&self, uid: u32) -> Res<Value> {
@@ -577,6 +583,34 @@ impl Conn {
                 })
             })
             .collect())
+    }
+
+    /// A player's second nationalities, by name as the game has them: read from the game, since the lists read at
+    /// connection hold his first only. None when they cannot be read now.
+    fn second_nations(&self, p: &PlayerSummary) -> Option<Vec<String>> {
+        let ties = self.session.relations(p).ok()?;
+        Some(ties.into_iter().filter(|t| t.tie == Tie::Nationality).filter_map(|t| t.name).collect())
+    }
+
+    /// The `hits` whose first or second nationality's name holds `nation`, accents and case ignored, as the core's
+    /// nation filter matches first ones.
+    fn keep_nationality<'a>(&self, hits: Vec<&'a PlayerSummary>, nation: &str) -> Vec<&'a PlayerSummary> {
+        let wanted = fold(nation);
+        let matches = |name: &str| fold(name).contains(&wanted);
+        hits.into_iter()
+            .filter(|p| {
+                p.nation.as_deref().is_some_and(matches)
+                    || self.second_nations(p).is_some_and(|names| names.iter().any(|n| matches(n)))
+            })
+            .collect()
+    }
+
+    /// A search row or profile summary of a player: the core's summary, with what it keeps out of its JSON and an
+    /// agent needs for transfers, and his second nationalities.
+    fn player_row(&self, p: &PlayerSummary) -> Value {
+        let mut row = player_row(p);
+        row["secondNations"] = json!(self.second_nations(p));
+        row
     }
 
     fn nations(&self) -> Vec<Nation> {
@@ -1014,6 +1048,9 @@ struct PlayerFilterArgs {
     core: PlayerFilter,
     min_transfer_value: Option<i64>,
     max_transfer_value: Option<i64>,
+    /// Whether `nation` also matches second nationalities.
+    #[serde(default)]
+    include_second_nationalities: bool,
 }
 
 /// The player order: one of the core's sort keys, or transferValue, which this server sorts by itself.
@@ -1126,6 +1163,9 @@ pub fn tool_list() -> Value {
         "nation": { "type": "string", "description": NATION_TEXT }, "club": { "type": "string" }, "clubUid": { "type": "integer" },
         "freeAgents": { "type": "boolean" }, "contractExpiresBy": date,
         "transferListed": { "type": "boolean" }, "loanListed": { "type": "boolean" },
+        "includeSecondNationalities": { "type": "boolean", "description": "With nation: also find players whose \
+            second nationality matches (for EU or national-team eligibility). Read from the game per candidate, so \
+            combine it with other filters." },
         "minTransferValue": { "type": "integer", "description": "Pounds. Keeps only players with a transfer value: \
             none who are not for sale." },
         "maxTransferValue": { "type": "integer", "description": "Pounds. Keeps only players with a transfer value: \
@@ -1179,7 +1219,7 @@ pub fn tool_list() -> Value {
             "fm_search_players",
             "Search players by name and filters; best current ability first unless ordered \
               otherwise. Rows: uid, name, age, nation, club, positions, contract end, CA, PA, transferValue (pounds; null when \
-              not for sale or unknown) and notForSale. Nation names are in the game's display language.",
+              not for sale or unknown), notForSale and secondNations (his other nationalities). Nation names are in the game's display language.",
             paging(player_filter, Some(player_order)),
             &ro
         ),
@@ -1392,6 +1432,11 @@ mod tests {
         assert_eq!(filter.core.position.as_deref(), Some("dl"));
         assert_eq!(filter.core.max_age, Some(23));
         assert_eq!(filter.core.attributes.len(), 1);
+        assert!(!filter.include_second_nationalities);
+        let filter: PlayerFilterArgs =
+            serde_json::from_value(json!({ "nation": "Sweden", "includeSecondNationalities": true })).unwrap();
+        assert!(filter.include_second_nationalities);
+        assert_eq!(filter.core.nation.as_deref(), Some("Sweden"));
     }
 
     fn bound(key: &str) -> AttributeBound {
