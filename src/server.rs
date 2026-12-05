@@ -8,9 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fmlibre_core::{
     ATTRIBUTE_GROUPS, ArraySource, AttributeBound, Change, ClubFilter, ClubIndex, Entity, Field, Healed, Kind, Lifted,
-    NOT_FOR_SALE, NameChange, NameKind, Nation, PERSONALITY, PlayerFilter, PlayerIndex, PlayerOrder, PlayerSummary,
-    RetirementSet, STAFF_ATTRIBUTE_GROUPS, Scale, Session, StaffFilter, StaffIndex, StaffOrder, Target, Tie, find_game,
-    fold, job_name, nations, sort_players, sort_staff,
+    LoanDetails, NOT_FOR_SALE, NameChange, NameKind, Nation, PERSONALITY, PlayerFilter, PlayerIndex, PlayerOrder,
+    PlayerSummary, RetirementSet, STAFF_ATTRIBUTE_GROUPS, Scale, Session, StaffFilter, StaffIndex, StaffOrder, Target,
+    Tie, find_game, fold, job_name, nations, sort_players, sort_staff,
 };
 use fmlibre_mem::Process;
 
@@ -233,6 +233,11 @@ impl Server {
         // With second nationalities, the nation is matched here, after the core's filter: it reads only main ones.
         let any_nation = if filter.include_second_nationalities { filter.core.nation.take() } else { None };
         let by_value = filter.min_transfer_value.is_some() || filter.max_transfer_value.is_some();
+        if filter.owned_by_club_uid.is_some() && !conn.session.loans_known() {
+            return Err("ownedByClubUid needs the game's loans, which FMLibreEditor cannot read on this game build. \
+                        Use clubUid, which finds the players at a club now, loanees included."
+                .into());
+        }
         let hits: Vec<_> = conn
             .players
             .search(&a.query)
@@ -248,8 +253,12 @@ impl Server {
             })
             .collect();
         let hits = conn.keep_personality(hits, Entity::Player, &personality, |p| p.target())?;
-        let mut hits = match any_nation.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        let hits = match any_nation.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
             Some(nation) => conn.keep_nationality(hits, nation),
+            None => hits,
+        };
+        let mut hits = match filter.owned_by_club_uid {
+            Some(club) => hits.into_iter().filter(|p| conn.owner(p) == Some(club)).collect(),
             None => hits,
         };
         if let Some(order) = a.order {
@@ -605,11 +614,32 @@ impl Conn {
             .collect()
     }
 
+    /// Where a player is on loan, if he is: none when he is not, or when the game's loans cannot be read.
+    fn loan(&self, p: &PlayerSummary) -> Option<LoanDetails> {
+        self.session.loan(p).ok().flatten()
+    }
+
+    /// The club that owns a player: his parent club while he is on loan, else the club he is at.
+    fn owner(&self, p: &PlayerSummary) -> Option<u32> {
+        match self.loan(p) {
+            Some(loan) => loan.parent_uid,
+            None => p.club_uid,
+        }
+    }
+
     /// A search row or profile summary of a player: the core's summary, with what it keeps out of its JSON and an
-    /// agent needs for transfers, and his second nationalities.
+    /// agent needs for transfers, his second nationalities, and his loan if he is on one.
     fn player_row(&self, p: &PlayerSummary) -> Value {
         let mut row = player_row(p);
         row["secondNations"] = json!(self.second_nations(p));
+        row["loan"] = match self.loan(p) {
+            Some(loan) => json!({
+                "ownedBy": loan.parent, "ownedByUid": loan.parent_uid,
+                "loanedTo": loan.club, "loanedToUid": loan.club_uid,
+                "until": loan.until.map(|d| date_text(d.to_number())),
+            }),
+            None => Value::Null,
+        };
         row
     }
 
@@ -1051,6 +1081,8 @@ struct PlayerFilterArgs {
     /// Whether `nation` also matches second nationalities.
     #[serde(default)]
     include_second_nationalities: bool,
+    /// Only players this club owns: those at it, and those it has out on loan; not those on loan at it.
+    owned_by_club_uid: Option<u32>,
 }
 
 /// The player order: one of the core's sort keys, or transferValue, which this server sorts by itself.
@@ -1163,6 +1195,8 @@ pub fn tool_list() -> Value {
         "nation": { "type": "string", "description": NATION_TEXT }, "club": { "type": "string" }, "clubUid": { "type": "integer" },
         "freeAgents": { "type": "boolean" }, "contractExpiresBy": date,
         "transferListed": { "type": "boolean" }, "loanListed": { "type": "boolean" },
+        "ownedByClubUid": { "type": "integer", "description": "Only players this club owns: those at it and those it \
+            has out on loan, but not players on loan at it from other clubs (clubUid finds everyone at a club now)." },
         "includeSecondNationalities": { "type": "boolean", "description": "With nation: also find players whose \
             second nationality matches (for EU or national-team eligibility). Read from the game per candidate, so \
             combine it with other filters." },
@@ -1219,7 +1253,8 @@ pub fn tool_list() -> Value {
             "fm_search_players",
             "Search players by name and filters; best current ability first unless ordered \
               otherwise. Rows: uid, name, age, nation, club, positions, contract end, CA, PA, transferValue (pounds; null when \
-              not for sale or unknown), notForSale and secondNations (his other nationalities). Nation names are in the game's display language.",
+              not for sale or unknown), notForSale, secondNations (his other nationalities) and loan (who \
+              owns him and where he is on loan, null when he is not on loan). Nation names are in the game's display language.",
             paging(player_filter, Some(player_order)),
             &ro
         ),
