@@ -16,15 +16,12 @@ editor for FM27. It uses the same build profiles, the same safety checks before 
 
 ## What you can ask
 
-- "Who are the best U21 strikers with at least 15 finishing and pace, under contract until 2028?"
-- "List the 10 left-backs with the highest PA for me."
-- "Find left-backs under 23 worth less than £15m, cheapest first."
-- "Which of my under-19s have professionalism and determination of 15 or more?"
-- "Find right-backs under 25 with a Spanish or Portuguese passport, including second nationalities."
-- "List every player Liverpool owns, including the ones out on loan."
-- "Show me newgen goalkeepers under 20 with potential ability of 140 or more."
-- "Preview setting my striker's finishing to 20, then apply it." (needs writes turned on)
-- "Undo the last change."
+Ask in your own words: anything about your save's players, staff and clubs. A few examples:
+
+- "Find left-backs under 23 worth less than £15m."
+- "Which of my under-19s have professionalism of 15 or more?"
+- "List every player Liverpool owns, including those out on loan."
+- "Preview setting my striker's finishing to 20, then apply it." (needs edits turned on)
 
 ## Read-only by default
 
@@ -239,6 +236,7 @@ ones it does, instead of being ignored. So the AI can correct itself rather than
 
 | fmlibre-mcp | FMLibreEditor core | Game builds with a profile | Tested on |
 |---|---|---|---|
+| 0.1.5 | v0.5.7 | Steam 26620374, 26797085, 27154886; Game Pass 0.9.2524.0, 0.9.2562.0, 0.9.2667.0; macOS | Windows, Steam build 27154886 |
 | 0.1.4 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | Windows, Steam build 26797085 |
 | 0.1.3 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | Windows, Steam build 26797085 |
 | 0.1.2 | v0.5.6 | Steam 26620374, 26797085; Game Pass 0.9.2524.0, 0.9.2562.0; macOS | Windows, Steam build 26797085 (Claude Desktop extension, MSIX install) |
