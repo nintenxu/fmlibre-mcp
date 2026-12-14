@@ -300,11 +300,9 @@ impl Server {
         let details = conn.session.player_details(player).map_err(err)?.ok_or_else(data_changed)?;
         let mut profile = json!(details);
         name_player_codes(&mut profile);
-        let row = conn.player_row(player);
-        // The details' own loan is fuller than the row's, so it stays.
-        for key in ["transferValue", "notForSale", "secondNations"] {
-            profile[key] = row[key].clone();
-        }
+        name_transfer_value(&mut profile, player.transfer_value);
+        // The details' own loan is fuller than a row's, so only the second nationalities come from there.
+        profile["secondNations"] = json!(conn.second_nations(player));
         let goalkeeper = player.positions.contains(&"gk");
         shorten_attributes(&mut profile, a.raw, if goalkeeper { &[] } else { goalkeeping_attributes() });
         Ok(profile)
@@ -850,9 +848,18 @@ fn transfer_value(p: &PlayerSummary) -> Option<i32> {
 /// needs for transfers.
 fn player_row(p: &PlayerSummary) -> Value {
     let mut row = json!(p);
-    row["transferValue"] = json!(transfer_value(p));
-    row["notForSale"] = json!(p.transfer_value == Some(NOT_FOR_SALE));
+    name_transfer_value(&mut row, p.transfer_value);
     row
+}
+
+/// Gives a player's JSON (a row, or a profile holding his summary) his transfer value as `transferValue`, the name this
+/// server has used since 0.1.4, with `notForSale`. From FMLibreEditor v0.5.7 the core writes the value itself, as
+/// `value`; that copy goes, so the value appears once.
+fn name_transfer_value(json: &mut Value, stored: Option<i32>) {
+    let Some(object) = json.as_object_mut() else { return };
+    object.remove("value");
+    object.insert("transferValue".into(), json!(known_value(stored)));
+    object.insert("notForSale".into(), json!(stored == Some(NOT_FOR_SALE)));
 }
 
 /// Sorts `items` by `value`, stably; those without a value go last whichever way.
@@ -1489,6 +1496,21 @@ mod tests {
         assert_eq!(known_value(Some(NOT_FOR_SALE)), None);
         assert_eq!(known_value(Some(-1)), None);
         assert_eq!(known_value(None), None);
+    }
+
+    #[test]
+    fn the_transfer_value_appears_once_under_its_own_name() {
+        // As FMLibreEditor v0.5.7's core writes a player: the value as `value`, beside `notForSale`.
+        let mut row = json!({ "name": "X", "value": 12_500_000, "notForSale": false });
+        name_transfer_value(&mut row, Some(12_500_000));
+        assert_eq!(row, json!({ "name": "X", "transferValue": 12_500_000, "notForSale": false }));
+        let mut row = json!({ "name": "Y", "value": null, "notForSale": true });
+        name_transfer_value(&mut row, Some(NOT_FOR_SALE));
+        assert_eq!(row, json!({ "name": "Y", "transferValue": null, "notForSale": true }));
+        // And as v0.5.6's wrote him, with no value at all.
+        let mut row = json!({ "name": "Z" });
+        name_transfer_value(&mut row, Some(-1));
+        assert_eq!(row, json!({ "name": "Z", "transferValue": null, "notForSale": false }));
     }
 
     #[test]
