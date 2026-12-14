@@ -22,6 +22,7 @@ editor for FM27. It uses the same build profiles, the same safety checks before 
 - "Which of my under-19s have professionalism and determination of 15 or more?"
 - "Find right-backs under 25 with a Spanish or Portuguese passport, including second nationalities."
 - "List every player Liverpool owns, including the ones out on loan."
+- "Show me newgen goalkeepers under 20 with potential ability of 140 or more."
 - "Preview setting my striker's finishing to 20, then apply it." (needs writes turned on)
 - "Undo the last change."
 
@@ -198,6 +199,9 @@ personality alone can take a few seconds.
 first, for questions such as EU or national-team eligibility. With `includeSecondNationalities`, the `nation`
 filter matches them too. Like personality, they are read from the game per player, so combine that filter with
 others.
+
+**Newgens.** `madeByGame: true` finds only players the game generated (newgens, such as youth intakes), and
+`false` only the database's own, real players. Player rows say which with `madeByGame`.
 
 **Owned players and loans.** `ownedByClubUid` finds the players a club owns: those at the club and those it has
 out on loan, but not players on loan at it from other clubs. (`clubUid` finds everyone at a club right now,

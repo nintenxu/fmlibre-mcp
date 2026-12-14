@@ -233,6 +233,11 @@ impl Server {
         // With second nationalities, the nation is matched here, after the core's filter: it reads only main ones.
         let any_nation = if filter.include_second_nationalities { filter.core.nation.take() } else { None };
         let by_value = filter.min_transfer_value.is_some() || filter.max_transfer_value.is_some();
+        if filter.core.made_by_game.is_some() && !conn.players.iter().any(|p| p.made_by_game.is_some()) {
+            return Err(
+                "madeByGame needs the game's newgen mark, which FMLibreEditor cannot read on this game build.".into()
+            );
+        }
         if filter.owned_by_club_uid.is_some() && !conn.session.loans_known() {
             return Err("ownedByClubUid needs the game's loans, which FMLibreEditor cannot read on this game build. \
                         Use clubUid, which finds the players at a club now, loanees included."
@@ -849,6 +854,7 @@ fn transfer_value(p: &PlayerSummary) -> Option<i32> {
 fn player_row(p: &PlayerSummary) -> Value {
     let mut row = json!(p);
     name_transfer_value(&mut row, p.transfer_value);
+    row["madeByGame"] = json!(p.made_by_game);
     row
 }
 
@@ -1240,6 +1246,8 @@ pub fn tool_list() -> Value {
         "transferListed": { "type": "boolean" }, "loanListed": { "type": "boolean" },
         "ownedByClubUid": { "type": "integer", "description": "Only players this club owns: those at it and those it \
             has out on loan, but not players on loan at it from other clubs (clubUid finds everyone at a club now)." },
+        "madeByGame": { "type": "boolean", "description": "true: only players the game generated (newgens, such as \
+            youth intakes); false: only the database's own, real players." },
         "includeSecondNationalities": { "type": "boolean", "description": "With nation: also find players whose \
             second nationality matches (for EU or national-team eligibility). Read from the game per candidate, so \
             combine it with other filters." },
@@ -1299,7 +1307,8 @@ pub fn tool_list() -> Value {
             "fm_search_players",
             "Search players by name and filters; best current ability first unless ordered \
               otherwise. Rows: uid, name, age, nation, club, positions, contract end, CA, PA, transferValue (pounds; null when \
-              not for sale or unknown), notForSale, secondNations (his other nationalities) and loan (who \
+              not for sale or unknown), notForSale, madeByGame (a newgen the game generated), secondNations \
+              (his other nationalities) and loan (who \
               owns him and where he is on loan, null when he is not on loan). Nation names are in the game's display language.",
             paging(player_filter, Some(player_order)),
             &ro
@@ -1539,6 +1548,9 @@ mod tests {
             serde_json::from_value(json!({ "nation": "Sweden", "includeSecondNationalities": true })).unwrap();
         assert!(filter.include_second_nationalities);
         assert_eq!(filter.core.nation.as_deref(), Some("Sweden"));
+        let filter: PlayerFilterArgs = serde_json::from_value(json!({ "madeByGame": true, "maxAge": 18 })).unwrap();
+        assert_eq!(filter.core.made_by_game, Some(true));
+        assert!(check_parameters("fm_search_players", &json!({ "filter": { "madeByGame": false } })).is_ok());
     }
 
     fn bound(key: &str) -> AttributeBound {
